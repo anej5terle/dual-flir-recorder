@@ -1,4 +1,4 @@
-# Dual FLIR Recorder
+# Dual FLIR Recorder v6
 
 A Python/Tkinter program for recording video from **two FLIR / Point Grey cameras at the same time**, built on the Spinnaker SDK (PySpin). It replaces `FlyCapture2Natan.exe` in the lab setup and adds:
 
@@ -7,7 +7,11 @@ A Python/Tkinter program for recording video from **two FLIR / Point Grey camera
 - the **same TCP remote control** as `FlyCapture2Natan.exe`, so `camera.py` / `bleachingtemperature.py` work unchanged
 - a **Bleaching experiment** tab that runs the `bleachingtemperature.py` sequence with the Arduino beam blocker (`beamblocker.py`)
 
-File: `dual_flir_recorder_v5.py` (one file)
+File: `dual_flir_recorder_v6.py` (one file). It replaces v5 (`dual_flir_recorder_v5.py`), which is still in the git history.
+
+**New in v6:** **measuring distances** in the live view, with a pixel-size calibration for each camera, a scale bar, and the pixel size saved in every recording's `.json`. See [3.2.1](#321-measuring-distances-new-in-v6).
+
+Also new in v6: a **Help tab** (or **F1** anywhere) that shows this manual, with a clickable table of contents and search. F1 jumps to the section for the tab you are on. Important controls are **coloured**: *● Record this camera* is bold red when on and grey *(OFF - not recorded)* when off; *Save timestamps* / *Save .json* are blue when on and orange when off; *● Start recording* is red and *▶ Run measurement* green. **☾ Dark** (top right of the Cameras tab) switches to dark mode, including the title bars, pop-out windows and the help; **☀ Light** switches back. The choice is remembered (in `dual_flir_recorder_settings.json`).
 
 **New in v5:** `_timestamps.csv` and `.json` are set for each camera separately with *Save timestamps* and *Save .json*, for example to keep timestamps from only one camera in a bleaching experiment (see [5.4](#54-the-sequence) and [7](#7-output-files)). These replace the shared *Also save _timestamps.csv + .json* checkbox.
 
@@ -52,7 +56,7 @@ The packages it installs are listed in `pyproject.toml`: PySpin, numpy (< 2, req
 Double-click `run_recorder.bat` (or `run_recorder_console.bat` to see errors), or:
 
 ```bat
-uv run dual_flir_recorder_v5.py
+uv run dual_flir_recorder_v6.py
 ```
 
 Other scripts in the folder run the same way, e.g. `uv run bleachingtemperature.py`.
@@ -103,8 +107,9 @@ Zooming only changes the display; the camera always records the full frame.
 | Action | Result |
 |---|---|
 | **Mouse wheel** over the image | zoom in/out around the point under the cursor (up to 64× the fitted view) |
-| **Left-drag** | move around the zoomed image |
-| **Double-click** or **Fit** | reset: whole frame fits the view |
+| **Left-drag** | move around the zoomed image (in *Measure* mode: draw a line) |
+| **Right- or middle-drag** | move around, also in *Measure* mode |
+| **Double-click** or **Fit** | reset: whole frame fits the view (double-click does nothing in *Measure* mode) |
 | **1:1** | one screen pixel per camera pixel |
 | **+ / −** | zoom in/out ×2 around the centre |
 
@@ -125,6 +130,58 @@ Next to the buttons:
 The display refresh adapts automatically: if large views take longer to draw, it refreshes a little less often so the buttons and sliders stay responsive. This affects only the display; recording always gets every frame.
 
 When zoomed in, pixels are drawn sharp (nearest neighbour), so single pixels can be inspected. With *Auto contrast* on, the contrast is stretched over the **visible part** of the image only. The zoom resets automatically when the image size changes (binning, ROI). The live previews in the *Bleaching experiment* tab can be zoomed the same way.
+
+#### 3.2.1 Measuring distances (new in v6)
+
+Below the zoom buttons of each camera (and in its pop-out window):
+
+**Measure** ☐ · **Scale bar** ☐ · **Calibrate...** · `1 px = 0.345 µm (10x objective)`
+
+**Measuring**
+1. Tick **Measure**. The cursor becomes a cross.
+2. **Left-drag** over the image to draw a line. Its length is shown next to it: `152.3 µm (441.2 px, 12.0°)`. Without a calibration, only pixels are shown.
+   - Hold **Shift** to keep the line exactly horizontal or vertical.
+   - Drag either **end** of the line to adjust it. Zoom in for precision; the line stays on the sample when you zoom or move.
+   - A **click** without dragging removes the line.
+   - **Right-drag** (or middle-drag) still moves the view.
+3. Untick *Measure* to get the normal left-drag panning back. The line stays visible until you click it away.
+
+The angle is measured counter-clockwise from the horizontal (0° = to the right, 90° = up).
+
+**Scale bar** shows a bar of a round length (1, 2 or 5 × 10ⁿ µm) in the bottom-right corner, about 1/5 of the view wide. It adapts to the zoom. It needs a calibration.
+
+**Calibrating a camera (Calibrate...)**
+
+Each camera is calibrated separately, because each has its own optics. The calibration is stored by the camera's **serial number** in `calibrations.json` next to the program. It is still there after reconnecting or restarting, and it does not matter which panel the camera is connected in.
+
+Two ways, like ImageJ:
+
+1. **From a calibration slide** (stage micrometer):
+   1. Focus on the slide, tick *Measure*, zoom in, and draw a line along a known distance, e.g. 10 divisions = 100 µm. Shift helps to keep it straight; drag the ends onto the marks precisely.
+   2. Open **Calibrate...**: it shows the line length in pixels. Enter the known distance and unit (nm / µm / mm), click **Calibrate from line**.
+   - Use a line as long as possible: the error of placing the ends (≈ 1 px) is then a small fraction.
+2. **Typing the pixel size** (as in ImageJ *Set Scale*): enter `1 pixel = 0.345 µm` and click **Set pixel size**. This is the pixel size of the image **as it is now** (with the current binning). For example: sensor pixel size / total magnification.
+
+*Note* (e.g. `10x objective`) is shown next to the pixel size and saved in the recordings.
+
+*Remove calibration* deletes the calibration of this camera; lengths are then shown in pixels again.
+
+**Saving and loading calibrations (files)**
+
+The camera keeps only its *current* calibration: calibrating again replaces it. To keep calibrations for later, for example one per objective:
+
+- **Save to file...** writes the current calibration of this camera to its own `.json` file. The default folder is `calibrations\` next to the program, and the default name is `<model>_<serial>_<note>.json`, e.g. `Grasshopper3_19343613_10x_objective.json`. So fill in the *Note* first.
+- **Load from file...** makes a saved file the current calibration of this camera again: the same pixel size, unit and note. The dialog then shows *Loaded from ...*.
+  - If the file was made with a **different camera**, you are asked first. Use it only if that camera has the same sensor pixel size and sits behind the same optics.
+  - Binning is handled as usual: the file stores the size of one sensor pixel.
+
+Typical use: calibrate each objective once with the slide, *Save to file...* each one (with notes `10x`, `40x`...), and later just *Load from file...* the one that matches the objective in use.
+
+The saved files are small and readable. Besides the calibration they contain `pixel_size_um_at_binning` (1×1, 2×2, 4×4) for reading by eye. They can be committed to the repo to share them; `calibrations.json` (the *current* calibrations of this PC) is not committed.
+
+**Binning and decimation** are taken into account automatically: the calibration is stored per sensor pixel, so after switching to 2×2 binning one image pixel is twice as large and lengths stay correct. **After changing the objective or other optics, calibrate again**: the program cannot detect that. One calibration is stored per camera.
+
+**In recordings**: the `.json` of each recording gets a `pixel_size` entry (see [7](#7-output-files)).
 
 ### 3.3 Camera settings: sliders
 
@@ -378,6 +435,16 @@ Each camera has its own *Save timestamps* and *Save .json* checkbox, and the two
 
 If timestamps are off, the `.json` shows `timestamps_saved: false`.
 
+**Pixel size (v6)**: if the camera is calibrated, the `.json` contains
+
+```json
+"pixel_size": {"x_um": 0.345, "y_um": 0.345, "binning": [1, 1], "um_per_sensor_px": 0.345,
+               "display_unit": "µm", "note": "10x objective",
+               "method": "line: 100 µm = 289.86 px", "calibrated": "2026-12-18T14:03:12"}
+```
+
+`x_um` / `y_um` is the size of one pixel of **this recording** in µm, with binning already included. Without a calibration: `"pixel_size": null`.
+
 **Dropped frames**: the camera numbers its frames (`frame_id`). Gaps are counted, written to the `.json` (`dropped_frames_by_frame_id`) and reported in the log.
 
 ---
@@ -463,7 +530,7 @@ File size = 58 + N × (60 + W·H·BytesPerPixel).
 
 FlyCapture2Natan.exe writes the text of the **last TCP message it received** as ASCII into the **first bytes of every frame**, followed by the bytes `00 FF 00 FF`. For example, frames recorded after `RECORDSTART name.twv` start with `RECORDSTART name.twv\x00\xff\x00\xff`. This overwrites a few dozen pixels in the top-left corner of the first image row. It is initially the text `FMF`.
 
-This program does the same when **"TWV: stamp last command text into first pixels"** is ticked (default), so the files are identical to the old ones. Untick it if those pixels matter for your analysis.
+This program does the same when **"TWV: stamp last command text into first pixels"** is ticked. In **v6 it is off by default**, so every frame is pure image data. Tick it only if an old analysis script reads that text, or the files must be byte-identical to FlyCapture2Natan.exe recordings. (v5 had it on by default.)
 
 ---
 
@@ -484,7 +551,7 @@ This program does the same when **"TWV: stamp last command text into first pixel
 | Beam blocker: `could not connect` | wrong COM port; Arduino IDE serial monitor still open; `pyserial` not installed |
 | Test without hardware | tick *Simulated (dry run, no Arduino)* before connecting the beam blocker |
 
-### Constants you may want to change (top of `dual_flir_recorder.py`)
+### Constants you may want to change (top of `dual_flir_recorder_v6.py`)
 
 | Constant | Default | Meaning |
 |---|---|---|

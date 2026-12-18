@@ -4,7 +4,9 @@ Records video from **two FLIR / Point Grey cameras at the same time** (Tkinter G
 It replaces `FlyCapture2Natan.exe`: same TCP port (5000) and commands, so existing scripts such as
 `bleachingtemperature.py` / `camera.py` work unchanged. It also has a bleaching-experiment tab that drives the beam blocker.
 
-Full manual (all GUI functions, file formats, TCP commands): [README_dual_flir_recorder_v5.md](README_dual_flir_recorder_v5.md)
+Full manual (all GUI functions, file formats, TCP commands): [README_dual_flir_recorder_v6.md](README_dual_flir_recorder_v6.md). It is also shown inside the program in the **Help** tab (**F1**).
+
+New in v6: **distance measurement** (pixel-size calibration per camera from a calibration slide or a typed pixel size, saved/loaded as files; measuring lines in µm; scale bar; pixel size saved in each recording), a **Help tab** (F1), colour-coded record/save options and **dark mode**.
 
 Windows x64 only.
 
@@ -60,8 +62,8 @@ Close SpinView / FlyCap / FlyCapture2Natan.exe first: only one program can use t
 - from a terminal in the project folder:
 
 ```powershell
-uv run dual_flir_recorder_v5.py
-uv run dual_flir_recorder_v5.py --port 5000 --host 0.0.0.0   # accept commands from other PCs
+uv run dual_flir_recorder_v6.py
+uv run dual_flir_recorder_v6.py --port 5000 --host 0.0.0.0   # accept commands from other PCs
 ```
 
 Other scripts run the same way, e.g. `uv run bleachingtemperature.py`.
@@ -91,7 +93,7 @@ Needs Python 3.10 x64 installed. In the project folder, with the wheel in `wheel
 ```powershell
 py -3.10 -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python dual_flir_recorder_v5.py
+.venv\Scripts\python dual_flir_recorder_v6.py
 ```
 
 The `.bat` launchers also use this `.venv`.
@@ -114,7 +116,12 @@ The `.bat` launchers also use this `.venv`.
 
 | File | What |
 |---|---|
-| `dual_flir_recorder_v5.py` | the recorder program |
+| `dual_flir_recorder_v6.py` | the recorder program |
+| `README_dual_flir_recorder_v6.md` | full manual (also the Help tab in the program) |
+| `calibrations.json` | current pixel-size calibration of each camera (created by v6; not committed, because it depends on the microscope) |
+| `dual_flir_recorder_settings.json` | remembers dark mode (created by v6; not committed) |
+| `calibrations/` | calibrations saved with *Save to file...* (one `.json` each, e.g. per objective); load them with *Load from file...* |
+| `check_recording.py` | quick check of a recording: bit depth, value range, saturation, fps, dropped frames (`uv run check_recording.py [file]`) |
 | `beamblocker.py` | beam blocker driver, loaded automatically by the experiment tab |
 | `camera.py`, `talker.py` | client for scripts: send SETFOLDER / RECORDSTART / RECORDSTOP over TCP |
 | `bleachingtemperature.py`, `elliptec.py`, `piezo.py` | experiment script and its device drivers |

@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-Dual FLIR Recorder
-==================
+Dual FLIR Recorder v6
+=====================
 Live view + simultaneous recording from two FLIR / Point Grey cameras
 (Spinnaker SDK / PySpin), with:
+
+  * NEW in v6: distance measurement in the live views. Per camera
+    pixel-size calibration ("Calibrate..." - from a line drawn on a calibration
+    slide, or by typing the pixel size like ImageJ's Set Scale), saved per
+    camera serial in calibrations.json and corrected for binning; "Measure"
+    mode draws a line and shows its length in µm; optional scale bar; the
+    pixel size is written into each recording's .json ("pixel_size").
 
   * quick controls per camera (FPS, exposure, gain, pixel format)
   * an "All parameters..." window per camera - a FlyCap/SpinView-style
@@ -49,13 +56,14 @@ Requirements:
     pip install numpy opencv-python pillow
     optional: pip install tifffile   (for the TIFF-stack format)
 
-Full documentation: README_dual_flir_recorder.md
+Full documentation: README_dual_flir_recorder_v6.md
 
-Run:  python dual_flir_recorder.py [--port 5000] [--host 127.0.0.1]
+Run:  uv run dual_flir_recorder_v6.py [--port 5000] [--host 127.0.0.1]
 """
 
 import argparse
 import contextlib
+import sys
 import datetime
 import json
 import os
@@ -66,6 +74,8 @@ import struct
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
+import webbrowser
 from tkinter import ttk, messagebox, filedialog
 
 import numpy as np
@@ -872,6 +882,7 @@ class CameraSlot:
         self.timestamps = True      # write _timestamps.csv for this camera
         self.save_json = True       # write .json for this camera (raw .bin always does)
         self.cam = None
+        self.scale_info = None      # callable -> dict with the pixel size (set by the GUI)
         self.latest = None
         self.fps = 0.0
         self.n_incomplete = 0
@@ -982,7 +993,7 @@ class RecordController:
         self.lock = threading.RLock()
         self.folder = os.getcwd()
         self.folder_version = 0
-        self.embed_info = True        # FlyCapture2Natan-style command text in first pixels
+        self.embed_info = False       # FlyCapture2Natan-style command text in first pixels (off in v6)
         self.info_string = "FMF"      # FlyCapture2Natan's initial value
         self.recording = False
         self.rec_name = None
@@ -1036,7 +1047,11 @@ class RecordController:
                 base = unique_base(os.path.join(self.folder, fname))
                 meta = s.cam.summary()
                 meta.update(recording_name=name, camera_label=s.label, format=fmt,
-                            created_by="dual_flir_recorder.py")
+                            created_by="dual_flir_recorder_v6.py")
+                try:
+                    meta["pixel_size"] = s.scale_info() if s.scale_info else None
+                except Exception as e:
+                    log(f"[{s.tag}] could not read the pixel size calibration: {e}")
                 w = FrameWriter(base, fmt, meta, timestamps=s.timestamps,
                                 save_json=s.save_json, info_getter=info_getter)
                 w.start()
@@ -1261,8 +1276,9 @@ class ZoomView:
     """Zoom / pan for a live-view canvas (display only - recording is unaffected).
 
     Mouse wheel  : zoom in/out around the cursor
-    Left drag    : move around
-    Double-click : fit whole frame (reset)
+    Left drag    : move around (in Measure mode: draw a line, see MeasureTool)
+    Right/middle drag : move around (always)
+    Double-click : fit whole frame (reset; not in Measure mode)
     Also: fit(), one_to_one(), zoom_by().
     """
     MAX_ZOOM = 64.0
@@ -1277,6 +1293,7 @@ class ZoomView:
         self.shape = None            # (h, w) of the last frame
         self.mouse = None            # last cursor position on the canvas
         self._drag = None
+        self.tool = None             # MeasureTool; gets the left button while tool.active
         self.item = canvas.create_image(0, 0, anchor="nw")
         canvas.tag_lower(self.item)
         self.hint = canvas.create_text(4, height - 3, anchor="sw", fill="#909090",
@@ -1288,8 +1305,12 @@ class ZoomView:
         canvas.bind("<Button-5>", lambda e: self._wheel_at(e.x, e.y, -1))
         canvas.bind("<ButtonPress-1>", self._on_press)
         canvas.bind("<B1-Motion>", self._on_drag)
-        canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "_drag", None))
-        canvas.bind("<Double-Button-1>", lambda e: self.fit())
+        canvas.bind("<ButtonRelease-1>", self._on_release)
+        canvas.bind("<Double-Button-1>", self._on_double)
+        for b in (2, 3):             # middle / right button always pans
+            canvas.bind(f"<ButtonPress-{b}>", self._pan_start)
+            canvas.bind(f"<B{b}-Motion>", self._pan_move)
+            canvas.bind(f"<ButtonRelease-{b}>", lambda e: setattr(self, "_drag", None))
         canvas.bind("<Motion>", lambda e: setattr(self, "mouse", (e.x, e.y)))
         canvas.bind("<Leave>", lambda e: setattr(self, "mouse", None))
         canvas.bind("<Configure>", self._on_configure, add="+")
@@ -1346,6 +1367,22 @@ class ZoomView:
             return fx, fy
         return None
 
+    def canvas_to_frame_f(self, x, y):
+        """Canvas point -> frame coordinates as floats (pixel i spans i..i+1),
+        clamped to the frame. None before the first frame."""
+        if not self.shape:
+            return None
+        x0, y0 = self._origin()
+        sc = self.scale
+        h, w = self.shape
+        return (min(max(x0 + (x + 0.5) / sc, 0.0), float(w)),
+                min(max(y0 + (y + 0.5) / sc, 0.0), float(h)))
+
+    def frame_to_canvas(self, fx, fy):
+        x0, y0 = self._origin()
+        sc = self.scale
+        return (fx - x0) * sc - 0.5, (fy - y0) * sc - 0.5
+
     # -- actions -----------------------------------------------------------------
     def fit(self):
         self.zoom, self.cx, self.cy = 1.0, None, None
@@ -1381,12 +1418,38 @@ class ZoomView:
     def _wheel_at(self, x, y, direction):
         self._zoom_to(self.zoom * (self.STEP if direction > 0 else 1 / self.STEP), x, y)
 
+    def _measuring(self):
+        return self.tool is not None and self.tool.active
+
     def _on_press(self, e):
+        if self._measuring():
+            self.c.focus_set()
+            self.tool.press(e)
+            return
+        self._pan_start(e)
+
+    def _on_drag(self, e):
+        if self._measuring():
+            self.mouse = (e.x, e.y)
+            self.tool.drag(e)
+            return
+        self._pan_move(e)
+
+    def _on_release(self, e):
+        self._drag = None
+        if self._measuring():
+            self.tool.release(e)
+
+    def _on_double(self, _e):
+        if not self._measuring():
+            self.fit()
+
+    def _pan_start(self, e):
         self.c.focus_set()
         if self.shape:
             self._drag = (e.x, e.y) + self._origin()
 
-    def _on_drag(self, e):
+    def _pan_move(self, e):
         self.mouse = (e.x, e.y)
         if self._drag is None or self.zoom <= 1.0:
             return
@@ -1458,6 +1521,509 @@ class ZoomView:
 
     def describe(self):
         return "fit" if self.zoom <= 1.0 else f"{self.zoom:.1f}x  ({self.scale:.2g}:1)"
+
+
+# ---------------------------------------------------------------------------
+# Distance measurement: per-camera pixel-size calibration, line tool, scale bar
+# ---------------------------------------------------------------------------
+CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibrations.json")
+CALIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibrations")  # saved files
+CALIB_FILE_TYPE = "dual_flir_recorder calibration"
+LENGTH_UNITS = {"nm": 1e-3, "µm": 1.0, "mm": 1e3}     # unit -> µm
+
+
+def fmt_length(um, unit):
+    return f"{um / LENGTH_UNITS.get(unit, 1.0):.4g} {unit}"
+
+
+def binning_factor(cam):
+    """(x, y) size of one image pixel in sensor pixels (binning x decimation)."""
+    fx = (cam.get_int("BinningHorizontal", 1) or 1) * (cam.get_int("DecimationHorizontal", 1) or 1)
+    fy = (cam.get_int("BinningVertical", 1) or 1) * (cam.get_int("DecimationVertical", 1) or 1)
+    return int(fx), int(fy)
+
+
+class Calibrations:
+    """Pixel size per camera serial, kept in calibrations.json next to the program.
+
+    Stored as the size of one *sensor* pixel (binning 1x1) in µm, so changing the
+    binning later keeps lengths correct. One entry per camera = one microscope /
+    objective; re-calibrate after changing the objective or the optics.
+    """
+
+    def __init__(self, path=CALIB_FILE):
+        self.path = path
+        self.data = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log(f"could not read {path}: {e}")
+
+    def get(self, serial):
+        return self.data.get(str(serial))
+
+    def set(self, serial, um_per_sensor_px, unit, note, method, binning, model=""):
+        self.data[str(serial)] = dict(
+            um_per_sensor_px=float(um_per_sensor_px), unit=unit, note=note, method=method,
+            binning_when_calibrated=list(binning), model=model,
+            date=datetime.datetime.now().isoformat(timespec="seconds"))
+        self.save()
+
+    def put(self, serial, entry):
+        self.data[str(serial)] = dict(entry)
+        self.save()
+
+    def set_note(self, serial, note):
+        e = self.get(serial)
+        if e is not None and e.get("note") != note:
+            e["note"] = note
+            self.save()
+
+    def clear(self, serial):
+        if self.data.pop(str(serial), None) is not None:
+            self.save()
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+
+class MeasureTool:
+    """Line measurement and scale bar drawn over a ZoomView's canvas.
+
+    While `active` (the "Measure" tick box) the left mouse button draws a line;
+    dragging near an end moves that end, Shift keeps the line horizontal or
+    vertical, a click without dragging removes the line. The line is kept in
+    frame coordinates, so it stays on the sample while zooming / panning.
+    get_scale() -> (x_um, y_um, unit) per image pixel, or None if not calibrated.
+    """
+    GRAB = 9          # screen px: how close to an end counts as grabbing it
+    COLOR = "#ffd400"
+
+    def __init__(self, zv, get_scale):
+        self.zv, self.c = zv, zv.c
+        self.get_scale = get_scale
+        self.active = False
+        self.show_bar = False
+        self.p0 = self.p1 = None          # line ends, frame coordinates (float)
+        self._moving = None               # 0 / 1 = end being dragged
+        self._new = False
+        c = self.c
+        self._shadow = c.create_line(0, 0, 0, 0, fill="black", width=4, state="hidden")
+        self._line = c.create_line(0, 0, 0, 0, fill=self.COLOR, width=2, state="hidden")
+        self._ends = [c.create_oval(0, 0, 0, 0, outline="black", fill=self.COLOR,
+                                    state="hidden") for _ in range(2)]
+        self._lbl_bg = c.create_rectangle(0, 0, 0, 0, fill="black", outline="",
+                                          state="hidden")
+        self._lbl = c.create_text(0, 0, fill=self.COLOR, font=("TkDefaultFont", 10, "bold"),
+                                  state="hidden")
+        self._bar_bg = c.create_rectangle(0, 0, 0, 0, fill="black", outline="",
+                                          state="hidden")
+        self._bar = c.create_rectangle(0, 0, 0, 0, fill="white", outline="black",
+                                       state="hidden")
+        self._bar_txt = c.create_text(0, 0, fill="white", anchor="s",
+                                      font=("TkDefaultFont", 10, "bold"), state="hidden")
+        zv.tool = self
+
+    # -- state -----------------------------------------------------------------
+    def set_active(self, on):
+        self.active = bool(on)
+        self.c.configure(cursor="crosshair" if self.active else "fleur")
+        self.zv.c.itemconfigure(self.zv.hint, text=(
+            "drag: measure · Shift: straight · right-drag: move · click: clear"
+            if self.active else "wheel: zoom · drag: move · double-click: fit"))
+
+    def clear(self):
+        self.p0 = self.p1 = None
+        self.update()
+
+    @property
+    def has_line(self):
+        return self.p0 is not None and self.p1 is not None
+
+    def delta_px(self):
+        """(dx, dy) of the line in image pixels, or None."""
+        if not self.has_line:
+            return None
+        return self.p1[0] - self.p0[0], self.p1[1] - self.p0[1]
+
+    def readout(self):
+        """Text with length (calibrated if possible), pixel length and angle."""
+        d = self.delta_px()
+        if d is None:
+            return ""
+        dx, dy = d
+        px = float(np.hypot(dx, dy))
+        ang = float(np.degrees(np.arctan2(-dy, dx))) + 0.0   # no "-0.0"
+        sc = self.get_scale()
+        if sc is None:
+            return f"{px:.1f} px  {ang:.1f}°"
+        sx, sy, unit = sc
+        return f"{fmt_length(float(np.hypot(dx * sx, dy * sy)), unit)}  ({px:.1f} px, {ang:.1f}°)"
+
+    # -- mouse (called by ZoomView while active) --------------------------------
+    def _pt(self, e, other=None):
+        p = self.zv.canvas_to_frame_f(e.x, e.y)
+        if p is not None and other is not None and (e.state & 0x0001):     # Shift
+            if abs(p[0] - other[0]) >= abs(p[1] - other[1]):
+                p = (p[0], other[1])
+            else:
+                p = (other[0], p[1])
+        return p
+
+    def press(self, e):
+        if not self.zv.shape:
+            return
+        self._new = False
+        if self.has_line:
+            for i, p in enumerate((self.p0, self.p1)):
+                x, y = self.zv.frame_to_canvas(*p)
+                if np.hypot(x - e.x, y - e.y) <= self.GRAB:
+                    self._moving = i
+                    return
+        p = self._pt(e)
+        self.p0 = self.p1 = p
+        self._moving, self._new = 1, True
+        self.update()
+
+    def drag(self, e):
+        if self._moving is None:
+            return
+        other = self.p0 if self._moving == 1 else self.p1
+        p = self._pt(e, other)
+        if p is None:
+            return
+        if self._moving == 1:
+            self.p1 = p
+        else:
+            self.p0 = p
+        self.update()
+
+    def release(self, e):
+        if self._moving is not None and self._new and self.has_line:
+            x0, y0 = self.zv.frame_to_canvas(*self.p0)
+            x1, y1 = self.zv.frame_to_canvas(*self.p1)
+            if np.hypot(x1 - x0, y1 - y0) < 3:      # plain click: remove the line
+                self.p0 = self.p1 = None
+        self._moving = None
+        self._new = False
+        self.update()
+
+    # -- drawing ------------------------------------------------------------------
+    def _hide(self, *items):
+        for it in items:
+            self.c.itemconfigure(it, state="hidden")
+
+    def update(self):
+        """Redraw line and scale bar for the current zoom/pan (call every refresh)."""
+        c = self.c
+        line_items = (self._shadow, self._line, *self._ends, self._lbl_bg, self._lbl)
+        if not self.zv.shape or not self.has_line:
+            self._hide(*line_items)
+        else:
+            x0, y0 = self.zv.frame_to_canvas(*self.p0)
+            x1, y1 = self.zv.frame_to_canvas(*self.p1)
+            c.coords(self._shadow, x0, y0, x1, y1)
+            c.coords(self._line, x0, y0, x1, y1)
+            for it, (x, y) in zip(self._ends, ((x0, y0), (x1, y1))):
+                c.coords(it, x - 3, y - 3, x + 3, y + 3)
+            # label beside the middle of the line, on the upper side
+            mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+            L = max(np.hypot(x1 - x0, y1 - y0), 1e-6)
+            nx, ny = (y1 - y0) / L, -(x1 - x0) / L
+            if ny > 0:
+                nx, ny = -nx, -ny
+            c.coords(self._lbl, mx + nx * 16, my + ny * 16)
+            c.itemconfigure(self._lbl, text=self.readout())
+            for it in line_items:
+                c.itemconfigure(it, state="normal")
+            bb = c.bbox(self._lbl)
+            if bb:
+                c.coords(self._lbl_bg, bb[0] - 3, bb[1] - 1, bb[2] + 3, bb[3] + 1)
+            for it in line_items:
+                c.tag_raise(it)
+            c.tag_raise(self._lbl_bg)
+            c.tag_raise(self._lbl)
+        self._update_bar()
+
+    def _update_bar(self):
+        c = self.c
+        items = (self._bar_bg, self._bar, self._bar_txt)
+        sc = self.get_scale() if (self.show_bar and self.zv.shape) else None
+        if sc is None:
+            self._hide(*items)
+            return
+        sx, _sy, unit = sc
+        f = LENGTH_UNITS.get(unit, 1.0)
+        screen_per_um = self.zv.scale / sx
+        target = (self.zv.W / 5) / screen_per_um / f       # ~1/5 of the view, in unit
+        mag = 10 ** np.floor(np.log10(target))
+        nice = max(m * mag for m in (1, 2, 5) if m * mag <= target)
+        bar_px = nice * f * screen_per_um
+        x1, y = self.zv.W - 14, self.zv.H - 14
+        x0 = x1 - bar_px
+        c.coords(self._bar, x0, y - 5, x1, y)
+        c.coords(self._bar_txt, (x0 + x1) / 2, y - 8)
+        c.itemconfigure(self._bar_txt, text=f"{nice:g} {unit}")
+        for it in items:
+            c.itemconfigure(it, state="normal")
+        bb = c.bbox(self._bar_txt)
+        top = bb[1] if bb else y - 24
+        c.coords(self._bar_bg, min(x0, bb[0] if bb else x0) - 6, top - 3, x1 + 6, y + 5)
+        for it in items:
+            c.tag_raise(it)
+
+
+class CalibrationDialog(tk.Toplevel):
+    """Set the pixel size of one camera: from a line drawn over a calibration
+    slide, or typed in directly (like ImageJ's Analyze > Set Scale)."""
+
+    def __init__(self, panel, tool):
+        super().__init__(panel)
+        self.panel, self.tool = panel, tool
+        cam = panel.slot.cam
+        self.serial, self.model = cam.serial, cam.model
+        self.cal = panel.app.calibrations
+        self.title(f"Pixel size - Camera {panel.slot.index + 1}: {cam.model} ({cam.serial})")
+        self.resizable(False, False)
+        self.transient(panel.winfo_toplevel())
+        e = self.cal.get(self.serial) or {}
+        unit = e.get("unit", "µm")
+        pad = dict(padx=6, pady=3)
+
+        self.cur_var = tk.StringVar()
+        ttk.Label(self, textvariable=self.cur_var, foreground="#0050a0", wraplength=470,
+                  justify="left").grid(row=0, column=0, sticky="w", padx=10, pady=(10, 4))
+
+        a = ttk.LabelFrame(self, text="1) From a line on a calibration slide")
+        a.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
+        ttk.Label(a, wraplength=450, justify="left",
+                  text="Tick 'Measure' in the live view and draw a line along a known distance "
+                       "of the slide (zoom in for precision; drag the line ends to adjust, "
+                       "hold Shift for a horizontal/vertical line). Then enter the real "
+                       "distance:").grid(row=0, column=0, columnspan=4, sticky="w", **pad)
+        ttk.Label(a, text="Line length:").grid(row=1, column=0, sticky="w", **pad)
+        self.line_var = tk.StringVar()
+        ttk.Label(a, textvariable=self.line_var).grid(row=1, column=1, columnspan=3,
+                                                      sticky="w", **pad)
+        ttk.Label(a, text="Known distance:").grid(row=2, column=0, sticky="w", **pad)
+        self.known_var = tk.StringVar(value="100")
+        ttk.Entry(a, textvariable=self.known_var, width=10).grid(row=2, column=1, sticky="w",
+                                                                 **pad)
+        self.known_unit = tk.StringVar(value=unit)
+        ttk.Combobox(a, textvariable=self.known_unit, values=list(LENGTH_UNITS),
+                     state="readonly", width=5).grid(row=2, column=2, sticky="w", **pad)
+        self.line_btn = ttk.Button(a, text="Calibrate from line", command=self.from_line)
+        self.line_btn.grid(row=2, column=3, sticky="e", **pad)
+
+        b = ttk.LabelFrame(self, text="2) Or type the pixel size (as in ImageJ 'Set Scale')")
+        b.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+        ttk.Label(b, text="1 pixel =").grid(row=0, column=0, sticky="w", **pad)
+        self.px_var = tk.StringVar()
+        ttk.Entry(b, textvariable=self.px_var, width=10).grid(row=0, column=1, sticky="w", **pad)
+        self.px_unit = tk.StringVar(value=unit)
+        ttk.Combobox(b, textvariable=self.px_unit, values=list(LENGTH_UNITS),
+                     state="readonly", width=5).grid(row=0, column=2, sticky="w", **pad)
+        ttk.Button(b, text="Set pixel size", command=self.from_pixel_size).grid(
+            row=0, column=3, sticky="e", **pad)
+        self.bin_var = tk.StringVar()
+        ttk.Label(b, textvariable=self.bin_var, foreground="#606060", wraplength=450,
+                  justify="left").grid(row=1, column=0, columnspan=4, sticky="w", **pad)
+
+        n = ttk.Frame(self)
+        n.grid(row=3, column=0, sticky="ew", padx=10, pady=4)
+        ttk.Label(n, text="Note (objective, setup):").pack(side="left")
+        self.note_var = tk.StringVar(value=e.get("note", ""))
+        ttk.Entry(n, textvariable=self.note_var, width=30).pack(side="left", padx=6)
+
+        btns = ttk.Frame(self)
+        btns.grid(row=4, column=0, sticky="ew", padx=10, pady=(6, 10))
+        ttk.Button(btns, text="Save to file...", command=self.save_file).pack(side="left")
+        ttk.Button(btns, text="Load from file...", command=self.load_file).pack(side="left",
+                                                                               padx=6)
+        ttk.Button(btns, text="Remove calibration", command=self.remove).pack(side="left")
+        ttk.Button(btns, text="Close", command=self.close).pack(side="right")
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<F1>", self._help)
+        self._fill_pixel_size()
+        self._poll()
+
+    def _help(self, _e=None):
+        show = getattr(self.panel.app, "show_help", None)
+        if show:
+            show("Measuring distances")
+        return "break"
+
+    def _binning(self):
+        return self.panel.binning() or (1, 1)
+
+    def _fill_pixel_size(self):
+        sc = self.panel.pixel_scale()
+        if sc is not None:
+            sx, _sy, unit = sc
+            self.px_var.set(f"{sx / LENGTH_UNITS[unit]:.6g}")
+            self.px_unit.set(unit)
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        if self.panel.slot.cam is None or self.panel.slot.cam.serial != self.serial:
+            self.close()            # camera disconnected / swapped
+            return
+        e = self.cal.get(self.serial)
+        bx, by = self._binning()
+        sc = self.panel.pixel_scale()
+        if e and sc:
+            sx, sy, unit = sc
+            txt = f"Current: 1 pixel = {fmt_length(sx, unit)}"
+            if abs(sx - sy) > 1e-12:
+                txt += f" x {fmt_length(sy, unit)}"
+            txt += f"  (binning {bx}x{by})"
+            if e.get("note"):
+                txt += f"  ·  {e['note']}"
+            txt += f"\nSet {e.get('date', '?').replace('T', ' ')} - {e.get('method', '')}"
+            if e.get("loaded_from"):
+                txt += f"\nLoaded from {os.path.basename(e['loaded_from'])}"
+        else:
+            txt = "Not calibrated - lengths are shown in pixels."
+        self.cur_var.set(txt)
+        d = self.tool.delta_px()
+        if d is None:
+            self.line_var.set("no line drawn yet")
+            self.line_btn.configure(state="disabled")
+        else:
+            self.line_var.set(f"{np.hypot(*d):.2f} px   (Δx {d[0]:.1f}, Δy {d[1]:.1f})")
+            self.line_btn.configure(state="normal")
+        self.bin_var.set(f"Pixel size of the current image (binning {bx}x{by}); "
+                         "it is adjusted automatically if the binning changes later.")
+        self._after = self.after(250, self._poll)
+
+    def _number(self, var, what):
+        try:
+            v = float(var.get().replace(",", "."))
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+        messagebox.showerror("Calibration", f"Enter a positive number for the {what}.",
+                             parent=self)
+        return None
+
+    def _store(self, um_per_sensor_px, unit, method):
+        bx, by = self._binning()
+        self.cal.set(self.serial, um_per_sensor_px, unit, self.note_var.get().strip(), method,
+                     (bx, by), self.model)
+        log(f"[{self.panel.slot.tag}] calibration: 1 pixel = "
+            f"{fmt_length(um_per_sensor_px * bx, unit)} (binning {bx}x{by}; {method})")
+        self._fill_pixel_size()
+
+    def from_line(self):
+        d = self.tool.delta_px()
+        known = self._number(self.known_var, "known distance")
+        if d is None or known is None:
+            return
+        bx, by = self._binning()
+        sensor_px = float(np.hypot(d[0] * bx, d[1] * by))     # length in sensor pixels
+        if sensor_px < 2:
+            messagebox.showerror("Calibration", "The line is too short.", parent=self)
+            return
+        unit = self.known_unit.get()
+        self._store(known * LENGTH_UNITS[unit] / sensor_px, unit,
+                    f"line: {known:g} {unit} = {np.hypot(*d):.2f} px")
+
+    def from_pixel_size(self):
+        v = self._number(self.px_var, "pixel size")
+        if v is None:
+            return
+        unit = self.px_unit.get()
+        bx, _by = self._binning()
+        self._store(v * LENGTH_UNITS[unit] / bx, unit, f"typed: 1 px = {v:g} {unit}")
+
+    def save_file(self):
+        """Write the current calibration of this camera to its own .json file."""
+        self.cal.set_note(self.serial, self.note_var.get().strip())
+        e = self.cal.get(self.serial)
+        if not e:
+            messagebox.showinfo("Calibration", "This camera is not calibrated yet - "
+                                "nothing to save.", parent=self)
+            return
+        os.makedirs(CALIB_DIR, exist_ok=True)
+        name = sanitize(f"{self.model.split()[0]}_{self.serial}_"
+                        f"{e.get('note') or e.get('date', '')[:10]}")
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Save calibration", initialdir=CALIB_DIR,
+            initialfile=name + ".json", defaultextension=".json",
+            filetypes=[("Calibration", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        out = dict(type=CALIB_FILE_TYPE, version=1, camera_serial=str(self.serial),
+                   camera_model=self.model,
+                   saved=datetime.datetime.now().isoformat(timespec="seconds"))
+        out.update({k: v for k, v in e.items() if k not in ("model", "loaded_from")})
+        out["pixel_size_um_at_binning"] = {
+            f"{b}x{b}": e["um_per_sensor_px"] * b for b in (1, 2, 4)}   # for reading by eye
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=2, ensure_ascii=False)
+        log(f"[{self.panel.slot.tag}] calibration saved to {path}")
+
+    def load_file(self):
+        """Use a calibration saved with 'Save to file...' for this camera."""
+        path = filedialog.askopenfilename(
+            parent=self, title="Load calibration",
+            initialdir=CALIB_DIR if os.path.isdir(CALIB_DIR) else None,
+            filetypes=[("Calibration", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            u = float(d["um_per_sensor_px"])
+            if d.get("type") != CALIB_FILE_TYPE or not u > 0:
+                raise ValueError("not a calibration file of this program")
+        except Exception as ex:
+            messagebox.showerror("Calibration", f"Could not load {os.path.basename(path)}:\n{ex}",
+                                 parent=self)
+            return
+        src = str(d.get("camera_serial", ""))
+        if src and src != str(self.serial) and not messagebox.askyesno(
+                "Other camera",
+                f"This calibration was made with camera {d.get('camera_model', '?')} "
+                f"({src}), not with this one ({self.model}, {self.serial}).\n\n"
+                "It is only correct if this camera has the same sensor pixel size and sits "
+                "behind the same optics. Use it anyway?", parent=self):
+            return
+        entry = dict(um_per_sensor_px=u, unit=d.get("unit", "µm"), note=d.get("note", ""),
+                     method=d.get("method", ""),
+                     binning_when_calibrated=d.get("binning_when_calibrated", [1, 1]),
+                     model=self.model, date=d.get("date", ""), loaded_from=path)
+        if entry["unit"] not in LENGTH_UNITS:
+            entry["unit"] = "µm"
+        self.cal.put(self.serial, entry)
+        self.note_var.set(entry["note"])
+        self._fill_pixel_size()
+        bx, _by = self._binning()
+        log(f"[{self.panel.slot.tag}] calibration loaded from {os.path.basename(path)}: "
+            f"1 pixel = {fmt_length(u * bx, entry['unit'])} (binning {bx}x{bx})")
+
+    def remove(self):
+        if self.cal.get(self.serial) and messagebox.askyesno(
+                "Calibration", "Remove the calibration of this camera?", parent=self):
+            self.cal.clear(self.serial)
+            log(f"[{self.panel.slot.tag}] calibration removed")
+
+    def close(self):
+        with contextlib.suppress(Exception):
+            self.cal.set_note(self.serial, self.note_var.get().strip())
+        self.panel.calib_dialog = None
+        with contextlib.suppress(tk.TclError):
+            if getattr(self, "_after", None):
+                self.after_cancel(self._after)
+            self.destroy()
 
 
 def describe_node(node):
@@ -1885,8 +2451,11 @@ class ParamSlider:
     # -- internals -----------------------------------------------------------
     def _update_state(self):
         on = self._enabled and not self._auto
-        self.scale.configure(state="normal" if on else "disabled",
-                             troughcolor="#c8d8f0" if on else "#e0e0e0")
+        if DARK["on"]:
+            trough = "#3d5a80" if on else "#353535"
+        else:
+            trough = "#c8d8f0" if on else "#e0e0e0"
+        self.scale.configure(state="normal" if on else "disabled", troughcolor=trough)
         self.entry.configure(state="normal" if on else "disabled")
         self.auto_cb.configure(state="normal" if self._enabled else "disabled")
 
@@ -1968,12 +2537,13 @@ class LiveWindow(tk.Toplevel):
         h = int(sh * 0.7)
         w = int(min(sw * 0.8, h * aspect))
         h = int(w / aspect)
-        self.geometry(f"{w}x{h + 60}")
+        self.geometry(f"{w}x{h + 90}")
         self.minsize(320, 260)
 
         self.canvas = tk.Canvas(self, width=w, height=h, bg="black", highlightthickness=0)
         self.canvas.pack(side="top", fill="both", expand=True)
         self.zv = ZoomView(self.canvas, w, h)
+        self.tool = MeasureTool(self.zv, panel.pixel_scale)
         self._rec = self.canvas.create_text(10, 10, anchor="nw", text="", fill="#ff3030",
                                             font=("TkDefaultFont", 14, "bold"))
         self._sat = self.canvas.create_text(w - 10, 10, anchor="ne", text="", fill="#ff3030",
@@ -1995,6 +2565,10 @@ class LiveWindow(tk.Toplevel):
         ttk.Label(bar, textvariable=self.stats_var).pack(side="left", padx=6)
         self.fs_btn = ttk.Button(bar, text="Full screen (F11)", command=self.toggle_fullscreen)
         self.fs_btn.pack(side="right")
+        mbar = ttk.Frame(self)
+        mbar.pack(side="bottom", fill="x", padx=4, pady=(3, 0))
+        self.measure_var, self.bar_var, self.calib_var = panel.add_measure_controls(
+            mbar, self.tool)
 
         self.bind("<F11>", lambda e: self.toggle_fullscreen())
         self.bind("<Escape>", lambda e: self.toggle_fullscreen(False))
@@ -2015,6 +2589,8 @@ class LiveWindow(tk.Toplevel):
         app = self.panel.app
         cm, ac, sm = app.cmap_var.get(), app.auto_var.get(), app.sat_var.get()
         self.zv.show(self.zv.compose(arr, lambda a: render_frame(a, cm, ac, sm)))
+        self.tool.update()
+        self.calib_var.set(self.panel.calib_text())
         self.zoom_var.set(self.zv.describe())
         self.pix_var.set(pixel_readout(self.zv, arr))
         mx = int(arr.max())
@@ -2026,13 +2602,16 @@ class LiveWindow(tk.Toplevel):
 
     def close(self):
         self.panel.popout = None
+        d = self.panel.calib_dialog
+        if d is not None and d.tool is self.tool:
+            d.close()
         with contextlib.suppress(tk.TclError):
             self.destroy()
 
 
 class SlotPanel(ttk.LabelFrame):
     def __init__(self, master, app, slot):
-        super().__init__(master, text=f"Camera {slot.index + 1}")
+        super().__init__(master, text=f"Camera {slot.index + 1}", style="Bold.TLabelframe")
         self.app = app
         self.slot = slot
         self.browser = None
@@ -2056,14 +2635,16 @@ class SlotPanel(ttk.LabelFrame):
         ttk.Entry(row, textvariable=self.label_var, width=12).grid(row=0, column=1, padx=(2, 12))
         self.label_var.trace_add("write", self._on_label)
         self.include_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row, text="Record this camera", variable=self.include_var,
-                        command=self._on_include).grid(row=0, column=2)
+        self.include_cb = ttk.Checkbutton(row, text="● Record this camera",
+                                          variable=self.include_var, style="Record.TCheckbutton",
+                                          command=self._on_include)
+        self.include_cb.grid(row=0, column=2)
         # same variables as the checkboxes in the Bleaching experiment tab
         self.ts_var = tk.BooleanVar(value=slot.timestamps)
-        ttk.Checkbutton(row, text="Save timestamps", variable=self.ts_var,
+        ttk.Checkbutton(row, text="Save timestamps", variable=self.ts_var, style="Side.TCheckbutton",
                         command=self._on_sidefiles).grid(row=0, column=3, padx=(12, 0))
         self.json_var = tk.BooleanVar(value=slot.save_json)
-        ttk.Checkbutton(row, text="Save .json", variable=self.json_var,
+        ttk.Checkbutton(row, text="Save .json", variable=self.json_var, style="Side.TCheckbutton",
                         command=self._on_sidefiles).grid(row=0, column=4, padx=(12, 0))
 
         self.canvas = tk.Canvas(self, width=VIEW_W, height=VIEW_H, bg="black",
@@ -2072,6 +2653,10 @@ class SlotPanel(ttk.LabelFrame):
         self.rowconfigure(2, weight=1)          # live view grows with the window
         self.columnconfigure(0, weight=1)
         self.zv = ZoomView(self.canvas, VIEW_W, VIEW_H)
+        self.tool = MeasureTool(self.zv, self.pixel_scale)
+        self.calib_dialog = None
+        self._bin_cache = None
+        slot.scale_info = self.scale_info
         self.zv.on_resize.append(lambda w, h: self.canvas.coords(self._sat_item, w - 8, 8))
         self._rec_item = self.canvas.create_text(8, 8, anchor="nw", text="", fill="#ff3030",
                                                  font=("TkDefaultFont", 12, "bold"))
@@ -2095,6 +2680,10 @@ class SlotPanel(ttk.LabelFrame):
         self.popout = None
         self.popout_btn = ttk.Button(zb, text="⧉ Pop out", command=self.open_popout)
         self.popout_btn.pack(side="right")
+
+        mb = ttk.Frame(zc)
+        mb.pack(side="top", fill="x", pady=(2, 0))
+        self.measure_var, self.bar_var, self.calib_var = self.add_measure_controls(mb, self.tool)
 
         self.stats_var = tk.StringVar(value="")
         ttk.Label(zc, textvariable=self.stats_var).pack(side="top", anchor="w", padx=1)
@@ -2137,8 +2726,89 @@ class SlotPanel(ttk.LabelFrame):
                                pady=(4, 0))
         self.recfmt_combo.bind("<<ComboboxSelected>>", self._on_recfmt)
 
-        self._controls = [self.params_btn, self.cap_cb]
+        self._controls = [self.params_btn, self.cap_cb] + self._calib_btns
         self._set_enabled(False)
+
+    # -- distance measurement --------------------------------------------------
+    def add_measure_controls(self, parent, tool):
+        """Measure / Scale bar / Calibrate... controls for one live view
+        (the panel's own or its pop-out window). Returns their variables."""
+        mv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(parent, text="Measure", variable=mv, style="Measure.TCheckbutton",
+                        command=lambda: tool.set_active(mv.get())).pack(side="left")
+        bv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(parent, text="Scale bar", variable=bv,
+                        command=lambda: setattr(tool, "show_bar", bv.get())).pack(
+            side="left", padx=(8, 0))
+        btn = ttk.Button(parent, text="Calibrate...", command=lambda: self.open_calibration(tool))
+        btn.pack(side="left", padx=8)
+        if self.slot.cam is None:
+            btn.configure(state="disabled")
+        if not hasattr(self, "_calib_btns"):
+            self._calib_btns = []
+        self._calib_btns.append(btn)
+        cv = tk.StringVar(value=self.calib_text())
+        ttk.Label(parent, textvariable=cv, foreground="#606060").pack(side="left")
+        return mv, bv, cv
+
+    def binning(self):
+        """(x, y) binning x decimation of the camera, re-read at most every 2 s."""
+        cam = self.slot.cam
+        if cam is None:
+            return None
+        now = time.monotonic()
+        c = self._bin_cache
+        if c is None or c[0] is not cam or now - c[1] > 2.0:
+            try:
+                b = binning_factor(cam)
+            except Exception:
+                b = (1, 1)
+            self._bin_cache = c = (cam, now, b)
+        return c[2]
+
+    def pixel_scale(self):
+        """(x_um, y_um, unit) per pixel of the current image, or None."""
+        cam = self.slot.cam
+        e = self.app.calibrations.get(cam.serial) if cam is not None else None
+        if not e:
+            return None
+        bx, by = self.binning()
+        u = e["um_per_sensor_px"]
+        return u * bx, u * by, e.get("unit", "µm")
+
+    def calib_text(self):
+        if self.slot.cam is None:
+            return ""
+        sc = self.pixel_scale()
+        if sc is None:
+            return "not calibrated (lengths in px)"
+        note = (self.app.calibrations.get(self.slot.cam.serial) or {}).get("note", "")
+        return f"1 px = {fmt_length(sc[0], sc[2])}" + (f"  ({note})" if note else "")
+
+    def scale_info(self):
+        """Pixel size for the recording's .json (also called from the TCP thread)."""
+        cam = self.slot.cam
+        e = self.app.calibrations.get(cam.serial) if cam is not None else None
+        if not e:
+            return None
+        bx, by = binning_factor(cam)
+        u = e["um_per_sensor_px"]
+        return dict(x_um=u * bx, y_um=u * by, binning=[bx, by], um_per_sensor_px=u,
+                    display_unit=e.get("unit", "µm"), note=e.get("note", ""),
+                    method=e.get("method", ""), calibrated=e.get("date", ""))
+
+    def open_calibration(self, tool=None):
+        tool = tool or self.tool
+        if self.slot.cam is None:
+            return
+        d = self.calib_dialog
+        if d is not None:
+            if d.tool is tool:
+                d.deiconify()
+                d.lift()
+                return
+            d.close()
+        self.calib_dialog = CalibrationDialog(self, tool)
 
     # -- helpers -----------------------------------------------------------
     def _set_enabled(self, on):
@@ -2154,6 +2824,8 @@ class SlotPanel(ttk.LabelFrame):
 
     def _on_include(self):
         self.slot.include = bool(self.include_var.get())
+        self.include_cb.configure(text="● Record this camera" if self.slot.include
+                                  else "Record this camera (OFF - not recorded)")
 
     def _on_sidefiles(self):
         self.slot.timestamps = bool(self.ts_var.get())
@@ -2182,13 +2854,17 @@ class SlotPanel(ttk.LabelFrame):
                 self.browser.close()
             if self.popout is not None:
                 self.popout.close()
+            if self.calib_dialog is not None:
+                self.calib_dialog.close()
             self.slot.disconnect()
             log(f"[{self.slot.tag}] disconnected")
             self.status_var.set("Disconnected")
-            self.status_lbl.configure(foreground="red")
+            self.status_lbl.configure(foreground=ui_color("red"))
             self.connect_btn.configure(text="Connect")
             self._set_enabled(False)
             self.zv.clear()
+            self.tool.clear()
+            self.calib_var.set("")
             self.stats_var.set("")
             return
 
@@ -2210,7 +2886,7 @@ class SlotPanel(ttk.LabelFrame):
             return
         log(f"[{self.slot.tag}] connected {info['model']} ({info['serial']})")
         self.status_var.set("Connected")
-        self.status_lbl.configure(foreground="green")
+        self.status_lbl.configure(foreground=ui_color("green"))
         self.connect_btn.configure(text="Disconnect")
         self._set_enabled(True)
         self.load_settings()
@@ -2400,6 +3076,8 @@ class SlotPanel(ttk.LabelFrame):
         if arr is not None:
             cm, ac, sm = self.app.cmap_var.get(), self.app.auto_var.get(), self.app.sat_var.get()
             self.zv.show(self.zv.compose(arr, lambda a: render_frame(a, cm, ac, sm)))
+            self.tool.update()
+            self.calib_var.set(self.calib_text())
             self.zoom_var.set(self.zv.describe())
             self.pix_var.set(pixel_readout(self.zv, arr))
             mx = int(arr.max())
@@ -2848,12 +3526,14 @@ class ExperimentTab(ttk.Frame):
             sf.grid(row=row_, column=1, columnspan=3, sticky="w", pady=(0, 4))
             for i, panel in enumerate(app.panels):
                 ttk.Checkbutton(sf, text=f"Camera {i + 1}", variable=getattr(panel, attr),
+                                style="Side.TCheckbutton",
                                 command=panel._on_sidefiles).pack(side="left", padx=(0, 8))
 
         # --- run ------------------------------------------------------------------
         rn = ttk.Frame(left)
         rn.grid(row=4, column=0, sticky="ew")
-        self.run_btn = ttk.Button(rn, text="▶ Run measurement", command=self.start, width=22)
+        self.run_btn = ttk.Button(rn, text="▶ Run measurement", command=self.start, width=22,
+                                  style="Go.TButton")
         self.run_btn.grid(row=0, column=0, padx=(0, 6))
         self.abort_btn = ttk.Button(rn, text="■ Abort", command=self.abort, state="disabled")
         self.abort_btn.grid(row=0, column=1)
@@ -2907,7 +3587,7 @@ class ExperimentTab(ttk.Frame):
             close_blocker(self.blocker)
             self.blocker = None
             self.bb_status.set("not connected")
-            self.bb_status_lbl.configure(foreground="red")
+            self.bb_status_lbl.configure(foreground=ui_color("red"))
             self._set_blocker_ui(False)
             log("Beam blocker disconnected")
             return
@@ -2928,7 +3608,7 @@ class ExperimentTab(ttk.Frame):
             messagebox.showerror("Beam blocker", f"Could not connect:\n{e}")
             return
         self.bb_status.set(f"connected: {desc}")
-        self.bb_status_lbl.configure(foreground="green")
+        self.bb_status_lbl.configure(foreground=ui_color("green"))
         self._set_blocker_ui(True)
         log(f"Beam blocker connected ({desc})")
 
@@ -3092,16 +3772,391 @@ def _numlike(s):
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Dark mode + program settings
+# ---------------------------------------------------------------------------
+DARK = {"on": False}
+DARK_FG = {     # hard-coded label colours (light) -> their dark-mode version
+    "#0050a0": "#7ab8ff", "#606060": "#a8a8a8", "#666666": "#b0b0b0", "#888888": "#9a9a9a",
+    "#d06000": "#ffa64d", "red": "#ff6b6b", "green": "#5fd35f", "black": "#e6e6e6",
+    "#c00000": "#ff6a6a", "#007000": "#5ed35e", "#005a9e": "#6cb4ff", "#808080": "#8b8b8b",
+}
+LIGHT_FG = {v: k for k, v in DARK_FG.items()}
+SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "dual_flir_recorder_settings.json")
+
+
+def ui_color(c):
+    """A colour adjusted for the current theme (use for colours set at run time)."""
+    return DARK_FG.get(c, c) if DARK["on"] else c
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(d):
+    with contextlib.suppress(Exception):
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2)
+
+
+def set_dark_titlebar(win, dark):
+    """Dark window title bar on Windows 10 (1809+) / 11; ignored elsewhere."""
+    if sys.platform != "win32":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):       # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old number)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+        # make Windows redraw the frame now (SWP_FRAMECHANGED | NOMOVE | NOSIZE |
+        # NOZORDER | NOACTIVATE), otherwise the title bar changes only later
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 0x1 | 0x2 | 0x4 | 0x10)
+
+
+# ---------------------------------------------------------------------------
+# Help tab (F1): quick reference + the manual (README) rendered from Markdown
+# ---------------------------------------------------------------------------
+HELP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "README_dual_flir_recorder_v6.md")
+
+QUICK_HELP = """# Quick reference
+
+Press **F1** anywhere for this help. F1 on the *Bleaching experiment* tab jumps to its section, F1 in the *Calibrate...* window to *Measuring distances*. Click a heading on the left to jump, or use *Search*. **☾ Dark** (top right of the Cameras tab) switches to dark mode.
+
+## Mouse and keys in the live views
+
+| Action | Result |
+|---|---|
+| Mouse wheel | zoom in/out around the cursor |
+| Left-drag | move around (in *Measure* mode: draw a measuring line) |
+| Right- or middle-drag | move around (always) |
+| Double-click / *Fit* | whole frame (not in *Measure* mode) |
+| Shift while measuring | horizontal / vertical line |
+| Click (in *Measure* mode) | remove the line |
+| F11 / Esc (pop-out window) | full screen on / off |
+"""
+
+
+def md_slug(title):
+    """GitHub-style anchor of a heading: '3.2 Live view' -> '32-live-view'."""
+    s = re.sub(r"[^\w\- ]", "", title.strip().lower())
+    return s.replace(" ", "-")
+
+
+class HelpTab(ttk.Frame):
+    """Shows QUICK_HELP and the manual (README_dual_flir_recorder_v6.md)."""
+
+    INLINE = re.compile(r"(\{#[0-9a-fA-F]{6}:[^}]+\}|\*\*[^*]+\*\*|`[^`]+`|"
+                        r"\[[^\]]+\]\([^)]+\)|(?<![\w*])\*[^*\s][^*]*\*)")
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.rowconfigure(1, weight=1)
+        self.columnconfigure(0, weight=1)
+
+        bar = ttk.Frame(self)
+        bar.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        ttk.Label(bar, text="Search:").pack(side="left")
+        self.find_var = tk.StringVar()
+        fe = ttk.Entry(bar, textvariable=self.find_var, width=30)
+        fe.pack(side="left", padx=4)
+        fe.bind("<Return>", lambda e: self.find_next())
+        ttk.Button(bar, text="Find next", command=self.find_next).pack(side="left")
+        self.find_msg = tk.StringVar()
+        ttk.Label(bar, textvariable=self.find_msg, foreground="#d06000").pack(side="left", padx=6)
+        ttk.Button(bar, text="Open manual file", command=self.open_file).pack(side="right")
+        ttk.Button(bar, text="Reload", command=self.render).pack(side="right", padx=4)
+
+        pw = ttk.PanedWindow(self, orient="horizontal")
+        pw.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        tf = ttk.Frame(pw)
+        self.toc = ttk.Treeview(tf, show="tree", selectmode="browse")
+        tsb = ttk.Scrollbar(tf, orient="vertical", command=self.toc.yview)
+        self.toc.configure(yscrollcommand=tsb.set)
+        self.toc.pack(side="left", fill="both", expand=True)
+        tsb.pack(side="right", fill="y")
+        self.toc.bind("<<TreeviewSelect>>", self._on_toc)
+        pw.add(tf, weight=1)
+
+        xf = ttk.Frame(pw)
+        fam = tkfont.nametofont("TkDefaultFont").actual("family")
+        mono = tkfont.nametofont("TkFixedFont").actual("family")
+        self.text = tk.Text(xf, wrap="word", padx=14, pady=10, borderwidth=0,
+                            font=(fam, 10), cursor="arrow", spacing1=1, spacing3=2)
+        xsb = ttk.Scrollbar(xf, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=xsb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        xsb.pack(side="right", fill="y")
+        pw.add(xf, weight=4)
+
+        t = self.text
+        t.tag_configure("h1", font=(fam, 17, "bold"), spacing1=14, spacing3=6)
+        t.tag_configure("h2", font=(fam, 14, "bold"), spacing1=14, spacing3=4)
+        t.tag_configure("h3", font=(fam, 12, "bold"), spacing1=10, spacing3=3)
+        t.tag_configure("h4", font=(fam, 10, "bold"), spacing1=8, spacing3=2)
+        t.tag_configure("bold", font=(fam, 10, "bold"))
+        t.tag_configure("italic", font=(fam, 10, "italic"))
+        t.tag_configure("code", font=(mono, 9))
+        t.tag_configure("block", font=(mono, 9), lmargin1=20, lmargin2=20, wrap="none")
+        t.tag_configure("li", lmargin1=12, lmargin2=28)
+        t.tag_configure("li2", lmargin1=32, lmargin2=48)
+        t.tag_configure("li3", lmargin1=52, lmargin2=68)
+        t.tag_configure("row", lmargin1=12, lmargin2=36)
+        t.tag_configure("quote", lmargin1=12, lmargin2=12)
+        t.tag_configure("link", underline=True)
+        self.apply_theme(DARK["on"])
+        t.tag_bind("link", "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind("link", "<Leave>", lambda e: t.configure(cursor="arrow"))
+        self.render()
+
+    HELP_COLORS = {   # light (False) / dark (True) colours of the help text
+        False: dict(text=("#ffffff", "#000000"), h12="#003a70", h34="#005a9e",
+                    code=("#eef1f4", "#a01040"), block="#f3f5f7", quote="#fff6d8",
+                    rule="#c0c0c0", link="#0060c0", found="#ffe060"),
+        True: dict(text=("#1e1f22", "#dcdcdc"), h12="#8cc4ff", h34="#6cb4ff",
+                   code=("#2d3035", "#ff8fb1"), block="#26292d", quote="#3a3320",
+                   rule="#555555", link="#7ab8ff", found="#806000"),
+    }
+
+    def apply_theme(self, dark):
+        c = self.HELP_COLORS[bool(dark)]
+        t = self.text
+        t.configure(background=c["text"][0], foreground=c["text"][1],
+                    insertbackground=c["text"][1], selectbackground="#2f65ca",
+                    selectforeground="#ffffff")
+        for tag in ("h1", "h2"):
+            t.tag_configure(tag, foreground=c["h12"])
+        for tag in ("h3", "h4"):
+            t.tag_configure(tag, foreground=c["h34"])
+        t.tag_configure("code", background=c["code"][0], foreground=c["code"][1])
+        t.tag_configure("block", background=c["block"])
+        t.tag_configure("quote", background=c["quote"])
+        t.tag_configure("rule", foreground=c["rule"])
+        t.tag_configure("link", foreground=c["link"])
+        t.tag_configure("found", background=c["found"])
+        # coloured {#rrggbb:...} spans
+        for tag in t.tag_names():
+            if re.fullmatch(r"c[0-9a-fA-F]{6}", tag):
+                t.tag_configure(tag, foreground=ui_color("#" + tag[1:]))
+
+    # -- rendering ----------------------------------------------------------------
+    def render(self):
+        try:
+            with open(HELP_FILE, encoding="utf-8") as f:
+                manual = f.read()
+        except OSError:
+            manual = (f"# Manual not found\n\n`{HELP_FILE}` is missing - it should be next to "
+                      "the program.")
+        t = self.text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        self.toc.delete(*self.toc.get_children())
+        self.anchors = {}            # slug -> text index mark
+        self.headings = []           # (title, mark)
+        self._n_links = 0
+        self._parse(QUICK_HELP + "\n---\n\n" + manual)
+        t.configure(state="disabled")
+
+    def _parse(self, md):
+        lines = md.splitlines()
+        i, parents = 0, {}
+        while i < len(lines):
+            ln = lines[i]
+            if ln.startswith("```"):                         # code block
+                i += 1
+                while i < len(lines) and not lines[i].startswith("```"):
+                    self.text.insert("end", lines[i] + "\n", "block")
+                    i += 1
+                i += 1
+                continue
+            if ln.lstrip().startswith("|"):                  # table
+                rows = []
+                while i < len(lines) and lines[i].lstrip().startswith("|"):
+                    cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                    if not all(re.fullmatch(r":?-+:?", c) for c in cells if c):
+                        rows.append(cells)
+                    i += 1
+                self._table(rows)
+                continue
+            m = re.match(r"(#{1,4})\s+(.*)", ln)
+            if m:
+                lvl, title = len(m.group(1)), m.group(2).strip()
+                mark = f"h{len(self.headings)}"
+                self.text.mark_set(mark, "end-1c")
+                self.text.mark_gravity(mark, "left")
+                self._inline(title, (f"h{lvl}",))
+                self.text.insert("end", "\n")
+                self.headings.append((title, mark))
+                self.anchors.setdefault(md_slug(self._plain(title)), mark)
+                if lvl <= 3:
+                    parent = parents.get(lvl - 1, "") if lvl > 1 else ""
+                    iid = self.toc.insert(parent, "end", text=self._plain(title),
+                                          values=(mark,), open=lvl < 2)
+                    parents[lvl] = iid
+                    for k in range(lvl + 1, 5):
+                        parents.pop(k, None)
+                i += 1
+                continue
+            if re.fullmatch(r"\s*-{3,}\s*", ln):
+                self.text.insert("end", "─" * 60 + "\n", "rule")
+            elif ln.startswith(">"):
+                self._inline(ln.lstrip("> ").rstrip(), ("quote",))
+                self.text.insert("end", "\n", "quote")
+            elif re.match(r"\s*([-*]|\d+\.)\s+", ln):
+                ind = len(ln) - len(ln.lstrip())
+                tag = "li" if ind < 2 else ("li2" if ind < 5 else "li3")
+                mm = re.match(r"\s*([-*]|\d+\.)\s+(.*)", ln)
+                bullet = "•" if mm.group(1) in "-*" else mm.group(1)
+                self.text.insert("end", bullet + "  ", (tag,))
+                self._inline(mm.group(2), (tag,))
+                self.text.insert("end", "\n", (tag,))
+            else:
+                self._inline(ln, ())
+                self.text.insert("end", "\n")
+            i += 1
+
+    def _table(self, rows):
+        """Tables as indented lines ("first cell - rest"), which wrap nicely."""
+        if not rows:
+            return
+        head, body = rows[0], rows[1:]
+        for r in body:
+            r = r + [""] * (len(head) - len(r))
+            self.text.insert("end", "▸ ", ("row",))
+            self._inline(r[0], ("row", "bold"))
+            rest = [c for c in r[1:]]
+            if len(head) == 2:
+                if rest[0]:
+                    self.text.insert("end", "  —  ", ("row",))
+                    self._inline(rest[0], ("row",))
+            else:
+                for h, c in zip(head[1:], rest):
+                    if c:
+                        self.text.insert("end", f"   {self._plain(h)}: ", ("row", "italic"))
+                        self._inline(c, ("row",))
+            self.text.insert("end", "\n", ("row",))
+        self.text.insert("end", "\n")
+
+    @staticmethod
+    def _plain(s):
+        s = re.sub(r"\{#[0-9a-fA-F]{6}:([^}]+)\}", r"\1", s)
+        s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+        return s.replace("**", "").replace("`", "").replace("*", "")
+
+    def _inline(self, s, tags):
+        t = self.text
+        pos = 0
+        for m in self.INLINE.finditer(s):
+            if m.start() > pos:
+                t.insert("end", s[pos:m.start()], tags)
+            tok = m.group(0)
+            if tok.startswith("{#"):                 # {#rrggbb:text} = coloured bold text
+                col, txt = tok[1:-1].split(":", 1)
+                ctag = "c" + col[1:]
+                t.tag_configure(ctag, foreground=ui_color(col),
+                                font=self.text.tag_cget("bold", "font"))
+                t.insert("end", txt, tags + (ctag,))
+            elif tok.startswith("**"):
+                t.insert("end", tok[2:-2], tags + ("bold",))
+            elif tok.startswith("`"):
+                t.insert("end", tok[1:-1], tags + ("code",))
+            elif tok.startswith("["):
+                lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+                self._n_links += 1
+                ltag = f"lnk{self._n_links}"
+                t.insert("end", lm.group(1), tags + ("link", ltag))
+                target = lm.group(2)
+                t.tag_bind(ltag, "<Button-1>", lambda e, tg=target: self._follow(tg))
+            else:
+                t.insert("end", tok[1:-1], tags + ("italic",))
+            pos = m.end()
+        if pos < len(s):
+            t.insert("end", s[pos:], tags)
+
+    # -- navigation ------------------------------------------------------------------
+    def _jump(self, mark):
+        self.text.yview(mark)
+
+    def _follow(self, target):
+        if target.startswith("#"):
+            mark = self.anchors.get(target[1:])
+            if mark:
+                self._jump(mark)
+        elif re.match(r"https?://", target):
+            webbrowser.open(target)
+        else:
+            path = os.path.join(os.path.dirname(HELP_FILE), target)
+            if os.path.exists(path):
+                with contextlib.suppress(Exception):
+                    os.startfile(path)
+
+    def _on_toc(self, _e=None):
+        sel = self.toc.selection()
+        if sel:
+            self._jump(self.toc.item(sel[0], "values")[0])
+
+    def goto(self, section):
+        """Jump to the first heading containing `section` (case-insensitive)."""
+        for title, mark in self.headings:
+            if section.lower() in self._plain(title).lower():
+                self.after_idle(lambda m=mark: self._jump(m))
+                return True
+        return False
+
+    def find_next(self):
+        q = self.find_var.get().strip()
+        t = self.text
+        t.tag_remove("found", "1.0", "end")
+        self.find_msg.set("")
+        if not q:
+            return
+        start = getattr(self, "_find_pos", "1.0")
+        idx = t.search(q, start, stopindex="end", nocase=True)
+        if not idx:
+            idx = t.search(q, "1.0", stopindex="end", nocase=True)
+            if idx:
+                self.find_msg.set("(from the top)")
+        if not idx:
+            self.find_msg.set("not found")
+            return
+        end = f"{idx}+{len(q)}c"
+        t.tag_add("found", idx, end)
+        t.see(idx)
+        self._find_pos = end
+
+    def open_file(self):
+        try:
+            os.startfile(HELP_FILE)
+        except Exception as e:
+            messagebox.showerror("Help", f"Could not open {HELP_FILE}:\n{e}")
+
+
 class App(tk.Tk):
     def __init__(self, host, port):
         super().__init__()
-        self.title("Dual FLIR Recorder")
+        self.title("Dual FLIR Recorder v6")
         self.system = SpinSystem()
         self.slots = [CameraSlot(i) for i in range(N_SLOTS)]
         self.controller = RecordController(self.slots)
+        self.calibrations = Calibrations()
         self.server = None
         self.available = []
         self._folder_seen = -1
+        self.settings = load_settings()
+        self._light_theme = ttk.Style(self).theme_use()
+        self._orig_opts = {}          # light-mode options of plain tk widgets
+        self._setup_styles()
 
         # tabs: cameras | bleaching experiment
         self.nb = ttk.Notebook(self)
@@ -3117,6 +4172,10 @@ class App(tk.Tk):
         top = ttk.Frame(cam_tab)
         top.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
         ttk.Button(top, text="Scan for cameras", command=self.scan_cameras).pack(side="left")
+        ttk.Button(top, text="? Help (F1)", style="Help.TButton",
+                   command=self.show_help).pack(side="right")
+        self.dark_btn = ttk.Button(top, text="☾ Dark", width=8, command=self.toggle_dark)
+        self.dark_btn.pack(side="right", padx=(0, 4))
         ttk.Label(top, text="   Colormap:").pack(side="left")
         self.cmap_var = tk.StringVar(value="Grayscale")
         ttk.Combobox(top, textvariable=self.cmap_var, values=list(COLORMAPS),
@@ -3154,15 +4213,183 @@ class App(tk.Tk):
 
         self.exp_tab = ExperimentTab(self.nb, self)
         self.nb.add(self.exp_tab, text="  Bleaching experiment  ")
+        self.help_tab = HelpTab(self.nb, self)
+        self.nb.add(self.help_tab, text="  Help (F1)  ")
+        self.bind_all("<F1>", self._on_f1)
+        # new windows (pop-out, calibration, parameters...) follow the theme
+        self.bind_class("Toplevel", "<Map>", self._on_toplevel_map, add="+")
+        if self.settings.get("dark_mode"):
+            self.apply_theme(True)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self.scan_cameras)
         self.after(200, self.toggle_server)
         self._tick()
 
+    # -- colours / help -----------------------------------------------------
+    def _setup_styles(self):
+        """Colours for the important controls (light or dark variant)."""
+        dark = DARK["on"]
+        st = ttk.Style(self)
+        base = tkfont.nametofont("TkDefaultFont")
+        if not hasattr(self, "_bold_font"):
+            self._bold_font = base.copy()
+            self._bold_font.configure(weight="bold")
+        bold = self._bold_font
+        red, grey, blue, orange, green, dis = (
+            ("#ff6b6b", "#8a8a8a", "#7ab8ff", "#ffa64d", "#5fd35f", "#666666") if dark else
+            ("#c00000", "#808080", "#005a9e", "#d06000", "#007000", "#a0a0a0"))
+        st.configure("Bold.TLabelframe.Label", font=bold)
+        # Record this camera: bold red when on, grey when the camera is left out
+        st.configure("Record.TCheckbutton", font=bold)
+        st.map("Record.TCheckbutton",
+               foreground=[("disabled", dis), ("selected", red), ("!selected", grey)],
+               font=[("!selected", str(base))])
+        # Save timestamps / .json: blue when on, orange when off (file not written)
+        st.map("Side.TCheckbutton",
+               foreground=[("disabled", dis), ("selected", blue), ("!selected", orange)])
+        st.map("Measure.TCheckbutton", foreground=[("selected", blue)],
+               font=[("selected", str(bold))])
+        st.configure("Rec.TButton", font=bold, foreground=red)
+        st.configure("Go.TButton", font=bold, foreground=green)
+        st.configure("Help.TButton", foreground=blue)
+
+    # -- dark mode ---------------------------------------------------------------
+    def toggle_dark(self):
+        self.apply_theme(not DARK["on"])
+        self.settings["dark_mode"] = DARK["on"]
+        save_settings(self.settings)
+
+    def apply_theme(self, dark):
+        DARK["on"] = bool(dark)
+        st = ttk.Style(self)
+        if dark:
+            bg, fg, field, btn, act, border, sel, dis = (
+                "#2b2b2b", "#e6e6e6", "#3a3d40", "#3c3f41", "#4b5054", "#555a5f", "#2f65ca",
+                "#7a7a7a")
+            st.theme_use("clam")
+            st.configure(".", background=bg, foreground=fg, fieldbackground=field,
+                         bordercolor=border, darkcolor=bg, lightcolor="#3a3a3a",
+                         troughcolor="#3a3a3a", selectbackground=sel,
+                         selectforeground="#ffffff", insertcolor=fg, arrowcolor=fg,
+                         focuscolor=border)
+            st.map(".", foreground=[("disabled", dis)], background=[("disabled", bg)])
+            st.configure("TButton", background=btn, bordercolor=border)
+            st.map("TButton", background=[("pressed", "#2f3133"), ("active", act),
+                                          ("disabled", bg)])
+            st.configure("TCheckbutton", indicatorbackground=field, indicatorforeground=fg)
+            st.map("TCheckbutton", background=[("active", bg)],
+                   indicatorbackground=[("disabled", bg), ("pressed", act)])
+            st.configure("TEntry", fieldbackground=field, foreground=fg, insertcolor=fg)
+            st.map("TEntry", fieldbackground=[("readonly", bg), ("disabled", bg)])
+            st.configure("TCombobox", fieldbackground=field, background=btn, foreground=fg,
+                         arrowcolor=fg)
+            st.map("TCombobox", fieldbackground=[("readonly", field), ("disabled", bg)],
+                   foreground=[("readonly", fg), ("disabled", dis)],
+                   selectbackground=[("readonly", field)],
+                   selectforeground=[("readonly", fg)], background=[("active", act)])
+            st.configure("TNotebook", background=bg, bordercolor=border)
+            st.configure("TNotebook.Tab", background="#333537", foreground="#c8c8c8",
+                         bordercolor=border, padding=(8, 3))
+            st.map("TNotebook.Tab", background=[("selected", "#454a4f")],
+                   foreground=[("selected", "#ffffff")])
+            st.configure("Treeview", background=field, fieldbackground=field, foreground=fg)
+            st.map("Treeview", background=[("selected", sel)],
+                   foreground=[("selected", "#ffffff")])
+            st.configure("Treeview.Heading", background=btn, foreground=fg)
+            st.configure("TScrollbar", background=btn, troughcolor=bg, bordercolor=border,
+                         arrowcolor=fg)
+            st.configure("TLabelframe", background=bg, bordercolor=border)
+            st.configure("TLabelframe.Label", background=bg, foreground=fg)
+            st.configure("TPanedwindow", background=bg)
+            lst = (field, fg, sel)
+        else:
+            st.theme_use(self._light_theme)
+            lst = ("#ffffff", "#000000", "#0078d7")
+        # drop-down lists of comboboxes (created later)
+        self.option_add("*TCombobox*Listbox.background", lst[0])
+        self.option_add("*TCombobox*Listbox.foreground", lst[1])
+        self.option_add("*TCombobox*Listbox.selectBackground", lst[2])
+        self._setup_styles()
+        self._recolor(self)
+        for w in self._all_toplevels():
+            self._recolor(w)
+            set_dark_titlebar(w, dark)
+        set_dark_titlebar(self, dark)
+        self.help_tab.apply_theme(dark)
+        for p in self.panels:                  # slider tracks follow enabled state + theme
+            for sl in p.sliders:
+                sl._update_state()
+        self.dark_btn.configure(text="☀ Light" if dark else "☾ Dark")
+
+    def _all_toplevels(self):
+        out, todo = [], list(self.winfo_children())
+        while todo:
+            w = todo.pop()
+            if isinstance(w, tk.Toplevel):
+                out.append(w)
+            todo.extend(w.winfo_children())
+        return out
+
+    def _on_toplevel_map(self, e):
+        if DARK["on"] and isinstance(e.widget, tk.Toplevel):
+            self._recolor(e.widget)
+            set_dark_titlebar(e.widget, True)
+
+    def _recolor(self, root):
+        """Apply the theme to hard-coded colours (ttk labels) and plain tk widgets."""
+        dark = DARK["on"]
+        fgmap = DARK_FG if dark else LIGHT_FG
+        tk_dark = {
+            tk.Text: dict(background="#1f1f1f", foreground="#dcdcdc",
+                          insertbackground="#dcdcdc"),
+            tk.Scale: dict(background="#3c3f41", activebackground="#5a6066",
+                           foreground="#e6e6e6", highlightbackground="#2b2b2b"),
+            tk.Toplevel: dict(background="#2b2b2b"),
+            tk.Tk: dict(background="#2b2b2b"),
+        }
+        todo = [root]
+        while todo:
+            w = todo.pop()
+            todo.extend(c for c in w.winfo_children() if not isinstance(c, tk.Toplevel))
+            if w is getattr(getattr(self, "help_tab", None), "text", None):
+                continue            # the help text has its own colours
+            if isinstance(w, ttk.Widget):
+                with contextlib.suppress(tk.TclError):
+                    fg = str(w.cget("foreground"))
+                    if fg in fgmap:
+                        w.configure(foreground=fgmap[fg])
+                continue
+            opts = next((o for cls, o in tk_dark.items() if isinstance(w, cls)), None)
+            if opts is None:
+                continue
+            key = str(w)
+            if dark:
+                if key not in self._orig_opts:
+                    self._orig_opts[key] = {k: w.cget(k) for k in opts}
+                w.configure(**opts)
+            elif key in self._orig_opts:
+                w.configure(**self._orig_opts.pop(key))
+
+    def show_help(self, section=None):
+        self.deiconify()
+        self.lift()
+        self.nb.select(self.help_tab)
+        if section:
+            self.help_tab.goto(section)
+
+    def _on_f1(self, _e=None):
+        # context help: jump to the part of the manual for the visible tab
+        cur = str(self.nb.select())
+        section = {str(self.exp_tab): "Bleaching experiment tab",
+                   str(self.cam_tab): "Cameras tab"}.get(cur)
+        if cur != str(self.help_tab):
+            self.show_help(section)
+        return "break"
+
     # -- recording bar -----------------------------------------------------
     def _build_record_bar(self):
-        f = ttk.LabelFrame(self.cam_tab, text="Recording (both cameras)")
+        f = ttk.LabelFrame(self.cam_tab, text="Recording (both cameras)", style="Bold.TLabelframe")
         f.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
         ttk.Label(f, text="Folder:").grid(row=0, column=0, sticky="w", padx=5, pady=3)
         self.folder_var = tk.StringVar(value=self.controller.folder)
@@ -3190,7 +4417,7 @@ class App(tk.Tk):
         bf = ttk.Frame(f)
         bf.grid(row=3, column=0, columnspan=5, sticky="w", padx=5, pady=(3, 6))
         self.rec_btn = ttk.Button(bf, text="● Start recording", command=self.toggle_record,
-                                  width=20)
+                                  width=20, style="Rec.TButton")
         self.rec_btn.pack(side="left")
         ttk.Button(bf, text="Snapshot", command=self.snapshot).pack(side="left", padx=6)
         self.rec_status_var = tk.StringVar(value="Idle")
@@ -3319,13 +4546,13 @@ class App(tk.Tk):
         if c.recording:
             self.rec_btn.configure(text="■ Stop recording")
             self.rec_status_var.set(f"● REC  {time.time() - c.rec_t0:7.1f} s   {c.rec_name}")
-            self.rec_status_lbl.configure(foreground="red")
+            self.rec_status_lbl.configure(foreground=ui_color("red"))
         else:
             self.rec_btn.configure(text="● Start recording")
             backlog = c.backlog()
             self.rec_status_var.set(f"Finishing writes... {backlog} frames queued"
                                     if backlog else "Idle")
-            self.rec_status_lbl.configure(foreground="black")
+            self.rec_status_lbl.configure(foreground=ui_color("black"))
         # adaptive refresh: if drawing (big / pop-out views) takes long, wait
         # longer so mouse, sliders and buttons stay responsive
         spent = (time.perf_counter() - t_start) * 1000

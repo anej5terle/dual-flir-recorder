@@ -3,3 +3,5 @@ __pycache__/
 .venv/
 python/
 wheels/*.whl
+calibrations.json
+dual_flir_recorder_settings.json

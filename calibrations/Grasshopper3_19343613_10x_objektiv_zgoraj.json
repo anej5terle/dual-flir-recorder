@@ -1,0 +1,21 @@
+{
+  "type": "dual_flir_recorder calibration",
+  "version": 1,
+  "camera_serial": "19343613",
+  "camera_model": "Grasshopper3 GS3-U3-23S6M",
+  "saved": "2026-12-18T16:40:47",
+  "um_per_sensor_px": 0.6,
+  "unit": "µm",
+  "note": "10x objektiv zgoraj",
+  "method": "typed: 1 px = 0.6 µm",
+  "binning_when_calibrated": [
+    1,
+    1
+  ],
+  "date": "2026-12-18T16:40:41",
+  "pixel_size_um_at_binning": {
+    "1x1": 0.6,
+    "2x2": 1.2,
+    "4x4": 2.4
+  }
+}
