@@ -1,0 +1,23 @@
+[project]
+name = "dual-flir-recorder"
+version = "5.0.0"
+description = "Record from two FLIR cameras at once; drop-in replacement for FlyCapture2Natan.exe"
+requires-python = "==3.10.*"
+dependencies = [
+    "numpy>=1.23,<2",          # PySpin 4.4 requires numpy < 2
+    "opencv-python",
+    "pillow",
+    "pyserial",                # beam blocker
+    "imageio",                 # bleachingtemperature.py
+    "tifffile",                # TIFF-stack output
+    "spinnaker-python==4.4.0.246",
+]
+
+[tool.uv]
+package = false
+# The PySpin wheel exists only for Windows x64, so only resolve for that.
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+# Not on PyPI: download from Teledyne FLIR and put it in wheels/ (see wheels/README.md).
+spinnaker-python = { path = "wheels/spinnaker_python-4.4.0.246-cp310-cp310-win_amd64.whl" }

@@ -1,0 +1,12 @@
+# For people not using uv (uv users: just run `uv sync`, this file is not needed).
+# Needs Python 3.10 x64:
+#   py -3.10 -m venv .venv
+#   .venv\Scripts\pip install -r requirements.txt
+# The PySpin wheel must be in wheels\ first (see wheels\README.md).
+numpy>=1.23,<2
+opencv-python
+pillow
+pyserial
+imageio
+tifffile
+./wheels/spinnaker_python-4.4.0.246-cp310-cp310-win_amd64.whl
