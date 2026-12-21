@@ -300,14 +300,24 @@ Manual buttons: **Block/Release camera (1)**, **Block/Release laser (2)**, **off
 | Power | laser power [mW] (set on the laser by hand; used only for the file name/log) |
 | Temperature | used only for the file name/log |
 | Spot # | spot number; with **Spot +1 after each run** it counts up automatically |
+| Decimal point as p | on by default: every decimal point in a filled-in value is written as `p` in the file name (`0.5` → `0p5`, `-1.5` → `-1p5`). The log CSV keeps normal numbers |
 | Baseline before | recording time **before** bleaching starts [s] (0 = as in bleachingtemperature.py) |
-| Folder | save folder (the same folder as in the Cameras tab) |
-| File name | template, default `BleachTime{tbleach:.2f}sPower{power}mW_spot{spot}_T{temperature}degC` |
+| Folder | save folder of this tab, default `..\test` (next to the program folder, here `C:\programi\Wrapper\Anej\test`); created if missing. It is independent of the Cameras tab folder: it is used only while a measurement runs, then the Cameras tab folder is restored. **Default** sets it back |
+| Naming | **Temperature** (bleaching at a temperature) or **Waveform (Vmin/Vmax/f)** (bleaching with a voltage waveform applied) |
+| Waveform | only in *Waveform* mode: type (Square, Ramp, Sine, Triangle, Sawtooth, DC, or type your own), **Vmin**, **Vmax** [V] and frequency **f** in Hz or mHz. Used only for the file name/log |
+| File name | template; each naming mode has its own (edits are kept when you switch back and forth). **Default** sets the template of the current naming mode back to its default |
 
-Available fields in the template: `{tbleach}` `{power}` `{tobserve}` `{temperature}` `{spot}` `{pre}` `{run}` `{date}` `{time}`. Python format specs work, e.g. `{tbleach:.2f}`. The blue line shows the resulting name and the approximate duration per run.
+Default templates:
+
+| Naming | Template | Example |
+|---|---|---|
+| Temperature | `BleachTime{tbleach:.2f}sPower{power}mW_spot{spot}_T{temperature}degC` | `BleachTime0p50sPower10mW_spot111_T56degC` |
+| Waveform | `BleachTime{tbleach:.2f}sPower{power}mW_spot{spot}_{waveform}_Vmin{vmin}V_Vmax{vmax}V_f{freq}` | `BleachTime0p50sPower10mW_spot111_Square_Vmin0V_Vmax5V_f500mHz` |
+
+Available fields in the template: `{tbleach}` `{power}` `{tobserve}` `{temperature}` `{spot}` `{pre}` `{run}` `{date}` `{time}`, plus `{waveform}` `{vmin}` `{vmax}` `{freq}` (value and unit together, e.g. `500mHz`), `{freq_value}` and `{freq_unit}`. Python format specs work, e.g. `{tbleach:.2f}`. The blue line shows the resulting name and the approximate duration per run.
 
 Each camera still adds its **File label** and uses its own **Record as** format, e.g.
-`BleachTime0.50sPower10mW_spot111_T56degC_cam1.twv`.
+`BleachTime0p50sPower10mW_spot111_T56degC_cam1.twv`.
 
 ### 5.3 Series
 
@@ -389,6 +399,13 @@ datetime,name,tbleach_s,power_mW,tobserve_s,temperature,spot,baseline_s,status
 
 `status` is `ok`, `aborted` or `error: …`.
 
+Runs in **Waveform** naming mode are logged to **`experiment_log_waveform.csv`** instead, with five extra columns:
+
+```
+datetime,name,tbleach_s,power_mW,tobserve_s,temperature,spot,baseline_s,waveform,vmin_V,vmax_V,freq,freq_unit,status
+2026-12-21T14:02:11,BleachTime0p50sPower10mW_spot111_Square_Vmin0V_Vmax5V_f500mHz,0.5,10,15.0,56,111,0.0,Square,0,5,500,mHz,ok
+```
+
 ---
 
 ## 6. Remote control from scripts (TCP)
@@ -430,6 +447,7 @@ Per camera and recording (`<label>` = File label):
 | `<name>_<label>.json` | camera model/serial, pixel format, size, exposure, gain, frame rate, number of frames, measured fps, dropped frames… |
 | `<name>_events.csv` | beam-blocker events (experiment tab only) |
 | `experiment_log.csv` | one line per experiment run (experiment tab only) |
+| `experiment_log_waveform.csv` | the same for runs in *Waveform* naming mode |
 
 Each camera has its own *Save timestamps* and *Save .json* checkbox, and the two work independently. A raw `.bin` always gets its `.json`, because it cannot be read without it. `load_recording` also needs the `.json` to read `.tif` and `.avi` recordings.
 

@@ -70,6 +70,7 @@ import os
 import queue
 import re
 import socket
+import string
 import struct
 import threading
 import time
@@ -3107,7 +3108,32 @@ class SlotPanel(ttk.LabelFrame):
 BLOCKER_CAMERA = 1   # channel 1 = shutter in front of the camera
 BLOCKER_LASER = 2    # channel 2 = bleaching laser beam
 
-DEFAULT_NAME_TEMPLATE = "BleachTime{tbleach:.2f}sPower{power}mW_spot{spot}_T{temperature}degC"
+# file-name templates of the two naming modes (Bleaching experiment tab -> "Naming")
+NAME_TEMPLATES = {
+    "temperature": "BleachTime{tbleach:.2f}sPower{power}mW_spot{spot}_T{temperature}degC",
+    "waveform": "BleachTime{tbleach:.2f}sPower{power}mW_spot{spot}_{waveform}"
+                "_Vmin{vmin}V_Vmax{vmax}V_f{freq}",
+}
+DEFAULT_NAME_TEMPLATE = NAME_TEMPLATES["temperature"]
+# default save folder of the Bleaching experiment tab: ..\test next to this program's folder
+DEFAULT_BLEACH_FOLDER = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "test")
+WAVEFORMS = ["Square", "Ramp", "Sine", "Triangle", "Sawtooth", "DC"]
+FREQ_UNITS = ["Hz", "mHz"]
+
+
+class _PointToP(string.Formatter):
+    """str.format that writes the decimal point of every filled-in field as 'p'
+    (0.5 -> 0p5, -1.5 -> -1p5); literal text of the template is left alone."""
+
+    def format_field(self, value, format_spec):
+        return super().format_field(value, format_spec).replace(".", "p")
+NAME_FIELDS = {
+    "temperature": "fields: {tbleach} {power} {tobserve} {temperature} {spot} {pre} "
+                   "{run} {date} {time}",
+    "waveform": "fields: {tbleach} {power} {tobserve} {spot} {pre} {run} {date} {time} "
+                "{waveform} {vmin} {vmax} {freq} (= value+unit, e.g. 500mHz)",
+}
 
 
 class SimulatedBlocker:
@@ -3294,8 +3320,10 @@ class ExperimentRunner(threading.Thread):
         self.t0 = None
         status = "ok"
         self._set(status=f"run {i + 1}/{n}: {name}")
+        wave = (f", {r['waveform']} {r['vmin']}..{r['vmax']} V @ {r['freq']}"
+                if r.get("mode") == "waveform" else "")
         log(f"=== Experiment run {i + 1}/{n}: {name}  (tbleach {r['tbleach']} s, "
-            f"tobserve {r['tobserve']} s)")
+            f"tobserve {r['tobserve']} s{wave})")
         try:
             if p["prepare"]:
                 self._set(phase="preparing beams (laser blocked, camera open)")
@@ -3355,15 +3383,23 @@ class ExperimentRunner(threading.Thread):
                     f.write("t_rel_s,host_time_s,event\n")
                     for t, what in self.events:
                         f.write(f"{t - t0:.4f},{t:.6f},{what}\n")
-            logp = os.path.join(folder, "experiment_log.csv")
+            wave = r.get("mode") == "waveform"
+            # waveform runs get their own log, so the columns of experiment_log.csv
+            # stay as they were
+            logp = os.path.join(folder, "experiment_log_waveform.csv" if wave
+                                else "experiment_log.csv")
             new = not os.path.exists(logp)
             with open(logp, "a") as f:
                 if new:
                     f.write("datetime,name,tbleach_s,power_mW,tobserve_s,temperature,spot,"
-                            "baseline_s,status\n")
+                            "baseline_s,"
+                            + ("waveform,vmin_V,vmax_V,freq,freq_unit," if wave else "")
+                            + "status\n")
+                extra = (f"{r['waveform']},{r['vmin']},{r['vmax']},{r['freq_value']},"
+                         f"{r['freq_unit']}," if wave else "")
                 f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')},{name},"
                         f"{r['tbleach']},{r['power']},{r['tobserve']},{r['temperature']},"
-                        f"{r['spot']},{r['pre']},{status}\n")
+                        f"{r['spot']},{r['pre']},{extra}{status}\n")
         except Exception as e:
             log(f"could not write experiment log: {e}")
 
@@ -3440,12 +3476,16 @@ class ExperimentTab(ttk.Frame):
         pr = ttk.LabelFrame(left, text="Measurement parameters")
         pr.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         self.vars = {}
+        # own save folder (independent of the Cameras tab); used only while a measurement runs
         ttk.Label(pr, text="Folder").grid(row=10, column=0, sticky="w", padx=4, pady=(2, 4))
-        fe = ttk.Entry(pr, textvariable=app.folder_var, width=50)   # same folder as Cameras tab
-        fe.grid(row=10, column=1, columnspan=4, sticky="w", padx=2, pady=(2, 4))
-        fe.bind("<FocusOut>", lambda e: app.controller.set_folder(app.folder_var.get()))
-        ttk.Button(pr, text="...", width=3, command=app._browse).grid(row=10, column=5,
-                                                                      sticky="w")
+        self.folder_var = tk.StringVar(value=DEFAULT_BLEACH_FOLDER)
+        ttk.Entry(pr, textvariable=self.folder_var, width=50).grid(
+            row=10, column=1, columnspan=4, sticky="w", padx=2, pady=(2, 4))
+        ttk.Button(pr, text="...", width=3, command=self._browse_folder).grid(row=10, column=5,
+                                                                              sticky="w")
+        ttk.Button(pr, text="Default", width=7,
+                   command=lambda: self.folder_var.set(DEFAULT_BLEACH_FOLDER)
+                   ).grid(row=10, column=6, sticky="w", padx=(2, 4))
 
         def field(row, col, key, label, default, unit="", width=9):
             ttk.Label(pr, text=label).grid(row=row, column=col, sticky="w", padx=4, pady=2)
@@ -3465,19 +3505,61 @@ class ExperimentTab(ttk.Frame):
         self.autoinc_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(pr, text="Spot +1 after each run", variable=self.autoinc_var
                         ).grid(row=3, column=0, columnspan=3, sticky="w", padx=4)
+        self.point_p_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(pr, text="Decimal point as p (0.5 → 0p5)", variable=self.point_p_var,
+                        command=self.update_preview
+                        ).grid(row=3, column=3, columnspan=3, sticky="w", padx=4)
 
-        ttk.Label(pr, text="File name").grid(row=4, column=0, sticky="w", padx=4, pady=(6, 2))
+        # naming mode: bleaching at a temperature, or with a voltage waveform applied
+        nm = ttk.Frame(pr)
+        nm.grid(row=4, column=0, columnspan=6, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(nm, text="Naming:").pack(side="left")
+        self.mode_var = tk.StringVar(value="temperature")
+        self._mode_shown = "temperature"
+        self._templates = dict(NAME_TEMPLATES)   # each mode keeps its own edited template
+        for val, txt in (("temperature", "Temperature"), ("waveform", "Waveform (Vmin/Vmax/f)")):
+            ttk.Radiobutton(nm, text=txt, value=val, variable=self.mode_var,
+                            command=self._on_mode).pack(side="left", padx=(8, 0))
+
+        self.wf_frame = wf = ttk.Frame(pr)
+        wf.grid(row=5, column=0, columnspan=6, sticky="w", padx=4, pady=(2, 0))
+        ttk.Label(wf, text="Waveform").grid(row=0, column=0, sticky="w", pady=2)
+        self.wf_var = tk.StringVar(value=WAVEFORMS[0])
+        ttk.Combobox(wf, textvariable=self.wf_var, values=WAVEFORMS, width=9
+                     ).grid(row=0, column=1, sticky="w", padx=(4, 10))
+        ttk.Label(wf, text="Vmin").grid(row=0, column=2, sticky="w")
+        self.vmin_var = tk.StringVar(value="0")
+        ttk.Entry(wf, textvariable=self.vmin_var, width=6).grid(row=0, column=3, padx=2)
+        ttk.Label(wf, text="V").grid(row=0, column=4, sticky="w", padx=(0, 10))
+        ttk.Label(wf, text="Vmax").grid(row=0, column=5, sticky="w")
+        self.vmax_var = tk.StringVar(value="5")
+        ttk.Entry(wf, textvariable=self.vmax_var, width=6).grid(row=0, column=6, padx=2)
+        ttk.Label(wf, text="V").grid(row=0, column=7, sticky="w", padx=(0, 10))
+        ttk.Label(wf, text="f").grid(row=0, column=8, sticky="w")
+        self.freq_var = tk.StringVar(value="1")
+        ttk.Entry(wf, textvariable=self.freq_var, width=6).grid(row=0, column=9, padx=2)
+        self.funit_var = tk.StringVar(value=FREQ_UNITS[0])
+        ttk.Combobox(wf, textvariable=self.funit_var, values=FREQ_UNITS, width=5,
+                     state="readonly").grid(row=0, column=10, sticky="w")
+        for v in (self.wf_var, self.vmin_var, self.vmax_var, self.freq_var, self.funit_var):
+            v.trace_add("write", lambda *a: self.update_preview())
+        wf.grid_remove()
+
+        ttk.Label(pr, text="File name").grid(row=6, column=0, sticky="w", padx=4, pady=(6, 2))
         self.tmpl_var = tk.StringVar(value=DEFAULT_NAME_TEMPLATE)
-        ttk.Entry(pr, textvariable=self.tmpl_var, width=58).grid(row=4, column=1, columnspan=5,
+        ttk.Entry(pr, textvariable=self.tmpl_var, width=58).grid(row=6, column=1, columnspan=5,
                                                                  sticky="w", padx=2,
                                                                  pady=(6, 2))
         self.tmpl_var.trace_add("write", lambda *a: self.update_preview())
-        ttk.Label(pr, text="fields: {tbleach} {power} {tobserve} {temperature} {spot} {pre} "
-                           "{run} {date} {time}", foreground="#666666",
-                  font=("TkDefaultFont", 8)).grid(row=5, column=1, columnspan=5, sticky="w")
+        ttk.Button(pr, text="Default", width=7,
+                   command=lambda: self.tmpl_var.set(NAME_TEMPLATES[self.mode_var.get()])
+                   ).grid(row=6, column=6, sticky="w", padx=(2, 4), pady=(6, 2))
+        self.fields_var = tk.StringVar(value=NAME_FIELDS["temperature"])
+        ttk.Label(pr, textvariable=self.fields_var, foreground="#666666",
+                  font=("TkDefaultFont", 8)).grid(row=7, column=1, columnspan=5, sticky="w")
         self.preview_var = tk.StringVar()
         ttk.Label(pr, textvariable=self.preview_var, foreground="#0050a0").grid(
-            row=6, column=0, columnspan=6, sticky="w", padx=4, pady=(2, 4))
+            row=8, column=0, columnspan=6, sticky="w", padx=4, pady=(2, 4))
 
         # --- series ---------------------------------------------------------------
         se = ttk.LabelFrame(left, text="Series (optional)")
@@ -3574,6 +3656,11 @@ class ExperimentTab(ttk.Frame):
         if p:
             self.mod_var.set(p)
 
+    def _browse_folder(self):
+        d = filedialog.askdirectory(initialdir=self.folder_var.get() or os.getcwd())
+        if d:
+            self.folder_var.set(os.path.normpath(d))
+
     def _set_blocker_ui(self, connected):
         for b in self.manual_btns:
             b.configure(state="normal" if connected else "disabled")
@@ -3640,8 +3727,33 @@ class ExperimentTab(ttk.Frame):
         s = self.vars[key].get().strip().replace(",", ".")
         return cast(float(s)) if cast is int else cast(s)
 
+    def _on_mode(self):
+        """Switch naming mode; each mode remembers its own (possibly edited) template."""
+        mode = self.mode_var.get()
+        if mode == self._mode_shown:
+            return
+        self._templates[self._mode_shown] = self.tmpl_var.get()
+        self._mode_shown = mode
+        if mode == "waveform":
+            self.wf_frame.grid()
+        else:
+            self.wf_frame.grid_remove()
+        self.fields_var.set(NAME_FIELDS[mode])
+        self.tmpl_var.set(self._templates[mode])   # also refreshes the preview
+
     def build_runs(self):
         """List of per-run parameter dicts, with file names."""
+        mode = self.mode_var.get()
+        wave = dict(waveform=self.wf_var.get().strip(),
+                    vmin=_numlike(self.vmin_var.get().strip()),
+                    vmax=_numlike(self.vmax_var.get().strip()),
+                    freq_value=_numlike(self.freq_var.get().strip()),
+                    freq_unit=self.funit_var.get())
+        wave["freq"] = f"{wave['freq_value']}{wave['freq_unit']}"
+        if mode == "waveform":
+            for k, label in (("vmin", "Vmin"), ("vmax", "Vmax"), ("freq_value", "f")):
+                if not isinstance(wave[k], (int, float)):
+                    raise ValueError(f"{label} is not a number")
         tb = self._num("tbleach")
         tobs = self._num("tobserve")
         pre = self._num("pre")
@@ -3659,9 +3771,13 @@ class ExperimentTab(ttk.Frame):
                 now = datetime.datetime.now()
                 fields = dict(tbleach=t, power=_numlike(power), tobserve=tobs,
                               temperature=_numlike(temp), spot=spot, pre=pre, run=k + 1,
-                              date=now.strftime("%Y%m%d"), time=now.strftime("%H%M%S"))
-                name = self.tmpl_var.get().format(**fields)
-                runs.append(dict(fields, name=name, power=power, temperature=temp))
+                              date=now.strftime("%Y%m%d"), time=now.strftime("%H%M%S"),
+                              **wave)
+                if self.point_p_var.get():
+                    name = _PointToP().format(self.tmpl_var.get(), **fields)
+                else:
+                    name = self.tmpl_var.get().format(**fields)
+                runs.append(dict(fields, name=name, power=power, temperature=temp, mode=mode))
                 k += 1
         return runs
 
@@ -3698,7 +3814,18 @@ class ExperimentTab(ttk.Frame):
         except Exception as e:
             messagebox.showerror("Parameters", f"Invalid parameters: {e}")
             return
-        self.app.controller.set_folder(self.app.folder_var.get())
+        ctrl = self.app.controller
+        folder = self.folder_var.get().strip().strip('"').strip("'")
+        if not folder:
+            messagebox.showerror("Folder", "Enter a folder for the measurement.")
+            return
+        prev = ctrl.folder
+        ctrl.set_folder(folder)
+        if os.path.normcase(os.path.abspath(ctrl.folder)) != \
+                os.path.normcase(os.path.abspath(folder)):
+            messagebox.showerror("Folder", f"Cannot create/use folder:\n{folder}")
+            return
+        self._prev_folder = prev     # the Cameras tab folder, restored when the run ends
         self.runner = ExperimentRunner(self.app, self.blocker, runs, p)
         self._n_runs = len(runs)
         self._spot_after = runs[-1]["spot"] + 1
@@ -3732,6 +3859,9 @@ class ExperimentTab(ttk.Frame):
                     self.vars["spot"].set(str(self._spot_after))
                 self.phase_var.set("")
                 self.runner = None
+                if getattr(self, "_prev_folder", None):
+                    self.app.controller.set_folder(self._prev_folder)
+                    self._prev_folder = None
         # previews
         if str(self.app.nb.select()) != str(self):
             return
